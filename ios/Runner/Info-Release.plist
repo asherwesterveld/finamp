@@ -84,6 +84,14 @@
 		</dict>
 		<key>NSAppleMusicUsageDescription</key>
 		<string>Finamp can use your media library to store downloaded songs. If you don't want this, Finamp can also download songs to the app's internal directory, which doesn't use any permissions.</string>
+		<key>NSLocalNetworkUsageDescription</key>
+		<string>Finamp can use the local network to discover Cast-enabled devices.</string>
+		<key>NSBonjourServices</key>
+		<array>
+			<string>_F007D354._googlecast._tcp</string>
+			<string>_6F511C87._googlecast._tcp</string>
+			<string>_googlecast._tcp</string>
+		</array>
 		<key>NSCameraUsageDescription</key>
 		<string>I don't know why this permission is being requested, you should probably deny it. If you can, create a GitHub issue with a screenshot of this message.</string>
 		<key>NSPhotoLibraryUsageDescription</key>

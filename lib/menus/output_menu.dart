@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:cast_plus/cast.dart';
 import 'package:finamp/color_schemes.g.dart';
 import 'package:finamp/components/Buttons/cta_medium.dart';
 import 'package:finamp/components/album_image.dart';
@@ -9,11 +10,13 @@ import 'package:finamp/components/Shortcuts/music_control_shortcuts.dart';
 import 'package:finamp/components/global_snackbar.dart';
 import 'package:finamp/components/themed_bottom_sheet.dart';
 import 'package:finamp/components/toggleable_list_tile.dart';
+import 'package:finamp/extensions/cast_extensions.dart';
 import 'package:finamp/l10n/app_localizations.dart';
 import 'package:finamp/models/finamp_models.dart';
 import 'package:finamp/models/jellyfin_models.dart';
 import 'package:finamp/services/feedback_helper.dart';
 import 'package:finamp/services/finamp_settings_helper.dart';
+import 'package:finamp/services/google_cast.dart';
 import 'package:finamp/services/jellyfin_api.dart' as jellyfin_api;
 import 'package:finamp/services/jellyfin_api_helper.dart';
 import 'package:finamp/services/music_player_background_task.dart';
@@ -250,12 +253,14 @@ class OutputTargetList extends StatefulWidget {
 class _OutputTargetListState extends State<OutputTargetList> {
   final audioHandler = GetIt.instance<MusicPlayerBackgroundTask>();
   final _remoteSessionService = GetIt.instance<RemoteSessionService>();
+  final _googleCast = GetIt.instance<GoogleCast>();
 
-  // Native routes and remote sessions load independently, so the (fast,
-  // local) routes can be shown immediately while the (slow, server
-  // round-trip) session list is still loading. Null = still loading.
+  // Native routes, remote sessions, and Google Cast devices load independently,
+  // so fast local routes show immediately while network discovery completes.
+  // Null = still loading.
   List<FinampOutputRoute>? _routes;
   List<SessionInfo>? _sessions;
+  List<CastDevice>? _castDevices;
 
   /// Discards results of superseded loads (the list is reloaded on remote
   /// state changes and after switching routes).
@@ -263,6 +268,7 @@ class _OutputTargetListState extends State<OutputTargetList> {
 
   String? switchingToRoute;
   String? _connectingToSessionId;
+  String? _connectingToCastId;
   String? _adoptingSessionId;
   bool _disconnecting = false;
   bool _stoppingRemote = false;
@@ -331,12 +337,15 @@ class _OutputTargetListState extends State<OutputTargetList> {
     });
   }
 
+  bool get _canDiscoverCast => !FinampSettingsHelper.finampSettings.isOffline;
+
   /// Reloads the targets. Lists already shown stay on screen until the new
   /// ones arrive, so a reload (e.g. once a connection is confirmed) doesn't
   /// flash the menu back to a loading spinner.
   void _loadTargets() {
     final generation = ++_loadGeneration;
     if (!_canListSessions) _sessions = [];
+    if (!_canDiscoverCast) _castDevices = [];
     unawaited(
       audioHandler
           .getRoutes() // empty off-Android
@@ -355,6 +364,39 @@ class _OutputTargetListState extends State<OutputTargetList> {
         }),
       );
     }
+    if (_canDiscoverCast) {
+      unawaited(
+        _loadCastDevices().then((devices) {
+          if (mounted && generation == _loadGeneration) setState(() => _castDevices = devices);
+        }),
+      );
+    }
+  }
+
+  Future<List<CastDevice>> _loadCastDevices() async {
+    try {
+      final discovered = await _googleCast.search();
+      final active = _googleCast.activeDevice;
+      if (active != null && !discovered.any((d) => d.id == active.id)) {
+        return [active, ...discovered];
+      }
+      return discovered;
+    } catch (_) {
+      final active = _googleCast.activeDevice;
+      return active != null ? [active] : [];
+    }
+  }
+
+  List<CastDevice> _orderedCastDevices(List<CastDevice> devices) {
+    final pinnedId = _connectingToCastId ?? _remoteSessionService.activeCastDeviceId;
+    int rank(CastDevice d) => d.id == pinnedId ? 0 : 1;
+    return [...devices]..sort((a, b) {
+      final byRank = rank(a).compareTo(rank(b));
+      if (byRank != 0) return byRank;
+      final byName = a.friendlyName.toLowerCase().compareTo(b.friendlyName.toLowerCase());
+      if (byName != 0) return byName;
+      return a.id.compareTo(b.id);
+    });
   }
 
   Future<List<SessionInfo>> _controllableSessions(List<SessionInfo> sessions) async {
@@ -421,6 +463,7 @@ class _OutputTargetListState extends State<OutputTargetList> {
   Widget build(BuildContext context) {
     final routes = _routes;
     final sessions = _sessions;
+    final castDevices = _castDevices;
     if (routes == null) {
       return SliverList(
         delegate: SliverChildListDelegate.fixed([
@@ -456,6 +499,8 @@ class _OutputTargetListState extends State<OutputTargetList> {
         )
       else
         ..._ordered(sessions).map((session) => _sessionTile(context, session)),
+      // Google Cast devices discovered on the local network via mDNS.
+      if (castDevices != null) ..._orderedCastDevices(castDevices).map((device) => _castDeviceTile(context, device)),
       if (!FinampSettingsHelper.finampSettings.isOffline && !FinampSettingsHelper.finampSettings.enablePlayon)
         Padding(
           padding: const EdgeInsets.all(12.0),
@@ -746,6 +791,64 @@ class _OutputTargetListState extends State<OutputTargetList> {
         // local one).
         if (!isConnected) {
           await _connect(session);
+        }
+      },
+      confirmationFeedback: false,
+      enabled: true,
+    );
+  }
+
+  Future<void> _connectCast(CastDevice device) async {
+    setState(() {
+      _connectingToCastId = device.id;
+    });
+    try {
+      await _remoteSessionService.connectGoogleCast(device);
+      GlobalSnackbar.message((context) => AppLocalizations.of(context)!.playOnPlayingOnDevice(device.friendlyName));
+    } catch (e) {
+      GlobalSnackbar.message((context) => AppLocalizations.of(context)!.playOnConnectFailed(e.toString()));
+    } finally {
+      if (mounted) {
+        setState(() {
+          _connectingToCastId = null;
+        });
+      }
+    }
+  }
+
+  Widget _castDeviceTile(BuildContext context, CastDevice device) {
+    final isConnected = _remoteSessionService.activeCastDeviceId == device.id;
+
+    Widget? trailing;
+    if (isConnected) {
+      trailing = IconButton(
+        icon: const Icon(TablerIcons.player_stop_filled),
+        iconSize: 36.0,
+        padding: EdgeInsets.zero,
+        constraints: const BoxConstraints.tightFor(width: 36.0, height: 36.0),
+        style: const ButtonStyle(tapTargetSize: MaterialTapTargetSize.shrinkWrap),
+        color: Theme.of(context).colorScheme.error,
+        tooltip: AppLocalizations.of(context)!.playOnStopAndDisconnect,
+        onPressed: _stoppingRemote ? null : _stopAndDisconnect,
+      );
+    }
+
+    return ToggleableListTile(
+      isLoading: _connectingToCastId == device.id || (isConnected && _stoppingRemote),
+      title: device.friendlyName,
+      subtitle: device.model ?? "Google Cast",
+      leading: Container(
+        padding: const EdgeInsets.all(16.0),
+        color: Theme.of(context).colorScheme.primary.withValues(alpha: 0.3),
+        child: const Icon(TablerIcons.cast),
+      ),
+      icon: isConnected ? TablerIcons.device_speaker_filled : TablerIcons.device_speaker,
+      trailing: trailing,
+      divider: true,
+      state: isConnected,
+      onToggle: (bool currentState) async {
+        if (!isConnected) {
+          await _connectCast(device);
         }
       },
       confirmationFeedback: false,

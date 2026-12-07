@@ -1,0 +1,352 @@
+import 'dart:async';
+
+import 'package:cast_plus/cast.dart';
+import 'package:finamp/extensions/cast_extensions.dart';
+import 'package:finamp/models/google_cast_models.dart';
+import 'package:finamp/models/jellyfin_models.dart';
+import 'package:finamp/services/finamp_settings_helper.dart';
+import 'package:finamp/services/finamp_user_helper.dart';
+import 'package:finamp/services/jellyfin_api.dart';
+import 'package:finamp/services/jellyfin_api_helper.dart';
+import 'package:get_it/get_it.dart';
+import 'package:logging/logging.dart';
+
+// https://github.com/jellyfin/jellyfin/blob/0e73a56a457cd5b91673da2e42304066aadffbdb/Jellyfin.Server/Migrations/Routines/AddDefaultCastReceivers.cs#L29
+const defaultCastAppId = "F007D354";
+// https://github.com/jellyfin/jellyfin-chromecast/blob/f8e263eaf02b57e495330f5022b0e6b58918928b/src/components/maincontroller.ts#L526
+const messageNamespace = "urn:x-cast:com.connectsdk";
+// https://github.com/jellyfin/jellyfin-chromecast/blob/f8e263eaf02b57e495330f5022b0e6b58918928b/src/helpers.ts#L43
+const ticksPerSecond = 10000000;
+
+/// Manages pure-Dart Google Cast sessions communicating with the
+/// `jellyfin-chromecast` receiver app via `cast_plus`.
+class GoogleCast {
+  final CastSessionManager _sessionManager = CastSessionManager();
+  final Logger _logger = Logger("GoogleCast");
+
+  JellyfinApiHelper get _jellyfinApiHelper => GetIt.instance<JellyfinApiHelper>();
+  FinampUserHelper get _finampUserHelper => GetIt.instance<FinampUserHelper>();
+
+  String? _appId;
+  String? _senderDeviceId;
+  CastDevice? _device;
+  CastSession? _session;
+  PublicSystemInfoResult? _serverInfo;
+  Stream<GoogleCastPayload>? _messageStream;
+  Stream<GoogleCastReceiverStatus>? _receiverStatusStream;
+  StreamSubscription<GoogleCastPayload>? _messageLogSubscription;
+  StreamSubscription<CastSessionState>? _stateSubscription;
+  GoogleCastReceiverVolume? _lastVolume;
+
+  final _disconnectController = StreamController<void>.broadcast();
+
+  /// Emits when the active Cast session ends unexpectedly or via [disconnect].
+  Stream<void> get onDisconnected => _disconnectController.stream;
+
+  bool get ready => _session?.state == CastSessionState.connected;
+
+  CastDevice? get activeDevice => _device;
+
+  GoogleCastReceiverVolume? get lastVolume => _lastVolume;
+
+  Future<List<CastDevice>> search({Duration timeout = const Duration(seconds: 5)}) async {
+    return CastDiscoveryService().search(timeout: timeout);
+  }
+
+  Future<void> connect(CastDevice targetDevice) async {
+    Future<void> ensureServerInfo() async {
+      _serverInfo ??= await _jellyfinApiHelper.loadServerPublicInfo();
+    }
+
+    Future<void> ensureDeviceId() async {
+      _senderDeviceId ??= await getDeviceInfo(
+        deviceId: FinampSettingsHelper.finampSettings.deviceId,
+      ).then((info) => info.id);
+    }
+
+    Future<void> ensureAppId() async {
+      if (_appId == null) {
+        try {
+          final userInfo = await _jellyfinApiHelper.getUser();
+          _appId = userInfo.configuration?.castReceiverId ?? defaultCastAppId;
+        } catch (e) {
+          _logger.warning("Failed to fetch user castReceiverId; using default: $e");
+          _appId = defaultCastAppId;
+        }
+      }
+    }
+
+    Future<void> setupReceiver(CastDevice device) async {
+      // _launch() requires _appId to be present and _acquireSession() to have completed.
+      await Future.wait([ensureAppId(), _acquireSession(device)]);
+      if (!ready) await _launch();
+    }
+
+    // serverInfo and deviceId are not required until we send Jellyfin messages,
+    // so they can be fetched concurrently while acquiring and launching the receiver.
+    await Future.wait([ensureServerInfo(), ensureDeviceId(), setupReceiver(targetDevice)]);
+
+    // Notify the receiver of our sender credentials/device identity.
+    // See: https://github.com/jellyfin/jellyfin-web/blob/ed4417b7de88bce02992f0ab91cde230c05d9fed/src/plugins/chromecastPlayer/plugin.js#L248
+    identify();
+  }
+
+  Future<void> _acquireSession(CastDevice targetDevice) async {
+    if (_session != null) {
+      if (targetDevice.id == _device?.id && ready) {
+        _log("Reusing existing session");
+        return;
+      }
+      await disconnect();
+    }
+
+    _log("Connecting to ${targetDevice.friendlyName}");
+    _session = await _sessionManager.startSession(targetDevice);
+    _device = targetDevice;
+    _lastVolume = null;
+
+    final session = _session!;
+    _messageStream = session.messageStream;
+
+    _messageLogSubscription = session.messageStream.listen((payload) {
+      if (payload["type"] == "error") {
+        _logger.warning("Received Cast error: ${payload["message"]}");
+      } else if (payload["type"] == "playbackerror") {
+        _logger.warning("Received Cast playback error: ${payload["message"]}");
+      } else if (payload["type"] == "RECEIVER_STATUS") {
+        final rawStatus = payload["status"];
+        if (rawStatus is Map) {
+          final status = GoogleCastReceiverStatus.fromJson(Map<String, dynamic>.from(rawStatus));
+          if (status.volume.level != null || status.volume.muted != null) {
+            _lastVolume = status.volume;
+          }
+        }
+      }
+      _logger.finest("<-- $payload");
+    });
+
+    _receiverStatusStream = session.messageStream
+        .where((payload) => payload["type"] == "RECEIVER_STATUS")
+        .map((payload) {
+          final rawStatus = payload["status"];
+          return GoogleCastReceiverStatus.fromJson(
+            rawStatus is Map ? Map<String, dynamic>.from(rawStatus) : const {},
+          );
+        });
+
+    _stateSubscription = session.stateStream.listen(
+      (state) {
+        _logger.finest("Session state: $state");
+        if (state == CastSessionState.closed) {
+          _disconnected();
+        }
+      },
+      onError: (Object error) {
+        _logger.warning("Session errored: $error");
+        _disconnected();
+      },
+      onDone: () {
+        _log("Session stream ended");
+        _disconnected();
+      },
+      cancelOnError: true,
+    );
+
+    _log("Connected");
+  }
+
+  Future<void> _launch() async {
+    _log("Launching app $_appId");
+    // https://docs.rs/crate/gcast/0.1.5/source/PROTOCOL.md#314
+    sendControlMessage("LAUNCH", {"appId": _appId});
+
+    await for (final GoogleCastPayload payload in _session!.messageStream.timeout(const Duration(seconds: 15))) {
+      switch (payload["type"]) {
+        // https://docs.rs/crate/gcast/0.1.5/source/PROTOCOL.md#328
+        case "LAUNCH_ERROR":
+          final reason = payload["reason"]?.toString() ?? "UNKNOWN";
+          _logger.warning("Failed to launch application: $reason");
+          throw StateError("Failed to launch Jellyfin Cast receiver: $reason");
+        // https://docs.rs/crate/gcast/0.1.5/source/PROTOCOL.md#323
+        case "RECEIVER_STATUS":
+          final apps = payload["status"]?["applications"] as List<dynamic>? ?? [];
+          for (final app in apps) {
+            if (app is Map && app["appId"] == _appId) {
+              _log("Launched app $_appId");
+              return;
+            }
+          }
+      }
+    }
+  }
+
+  Future<void> disconnect() async {
+    final session = _session;
+    if (session == null) return;
+    final sessionId = session.sessionId;
+    _log("Disconnecting");
+    try {
+      await _sessionManager.endSession(sessionId);
+    } catch (e) {
+      _logger.warning("Error ending Cast session $sessionId: $e");
+    } finally {
+      _disconnected();
+    }
+  }
+
+  void _disconnected() {
+    if (_session == null && _device == null) return;
+    unawaited(_messageLogSubscription?.cancel());
+    _messageLogSubscription = null;
+    unawaited(_stateSubscription?.cancel());
+    _stateSubscription = null;
+    _receiverStatusStream = null;
+    _messageStream = null;
+    _session = null;
+    _device = null;
+    _lastVolume = null;
+    _log("Disconnected");
+    _disconnectController.add(null);
+  }
+
+  Stream<GoogleCastPayload> subscribeTo(String type) {
+    if (_messageStream == null) throw StateError("NOT_READY");
+
+    return _messageStream!
+        .where((payload) => payload["type"] == type)
+        .map((payload) {
+          final data = payload["data"];
+          return data is Map ? Map<String, dynamic>.from(data) : const <String, dynamic>{};
+        });
+  }
+
+  Stream<GoogleCastReceiverVolume> subscribeVolume() {
+    if (_receiverStatusStream == null) throw StateError("NOT_READY");
+    return _receiverStatusStream!.map((payload) => payload.volume);
+  }
+
+  // ref: https://github.com/jellyfin/jellyfin-chromecast/blob/f8e263eaf02b57e495330f5022b0e6b58918928b/src/components/jellyfinActions.ts#L95
+  Stream<GoogleCastPlaybackProgress> subscribePlayback() {
+    if (_messageStream == null) throw StateError("NOT_READY");
+    const playbackCommands = {
+      "playbackprogress",
+      "playbackstart",
+      "playbackstop",
+      "repeatmodechange",
+      "volumechange",
+      "playstatechange",
+    };
+
+    return _messageStream!
+        .where((payload) => playbackCommands.contains(payload["type"]))
+        .map((payload) {
+          final eventType = payload["type"] as String;
+          final rawData = payload["data"];
+          final data = rawData is Map ? Map<String, dynamic>.from(rawData) : const <String, dynamic>{};
+          return GoogleCastPlaybackProgress.fromMessage(eventType, data);
+        });
+  }
+
+  bool isReadyOn(CastDevice device) => ready && _device?.id == device.id;
+
+  // https://github.com/jellyfin/jellyfin-chromecast/blob/f8e263eaf02b57e495330f5022b0e6b58918928b/src/components/maincontroller.ts#L525
+  void sendMessage(String command, [GoogleCastPayload options = const {}]) {
+    if (!ready) {
+      _logger.warning("Failed to send message '$command': not ready");
+      throw StateError("NOT_READY");
+    }
+    final user = _finampUserHelper.currentUser;
+    if (user == null || _serverInfo == null || _device == null) {
+      _logger.warning("Failed to send message '$command': missing user/server/device context");
+      throw StateError("NOT_READY");
+    }
+
+    // https://github.com/jellyfin/jellyfin-web/blob/948d792677b62ac5afe28813fed827c5e24b7090/src/plugins/chromecastPlayer/plugin.js#L323
+    final GoogleCastPayload payload = {
+      "command": command,
+      "options": options,
+      "userId": user.id,
+      "deviceId": _senderDeviceId,
+      "accessToken": user.accessToken,
+      "serverAddress": user.baseURL,
+      "serverId": user.serverId,
+      "serverVersion": _serverInfo!.version,
+      "receiverName": _device!.friendlyName,
+    };
+
+    _sendMessage(messageNamespace, payload);
+  }
+
+  void sendControlMessage(String type, [GoogleCastPayload options = const {}]) {
+    _sendMessage(CastSession.kNamespaceReceiver, {"type": type, ...options});
+  }
+
+  void _sendMessage(String namespace, GoogleCastPayload payload) {
+    _logger.finest("--> [$namespace]: $payload");
+    _session!.sendMessage(namespace, payload);
+  }
+
+  // ---- Cast receiver volume controls ----
+  // Volume is handled on the Cast receiver namespace, not the Jellyfin app namespace.
+  // https://docs.rs/crate/gcast/0.1.5/source/PROTOCOL.md#367
+
+  void mute() => _setVolume(const GoogleCastReceiverVolume(muted: true));
+
+  void unmute([double? volumeLevel]) => _setVolume(GoogleCastReceiverVolume(muted: false, level: volumeLevel));
+
+  void setVolume(double level) => _setVolume(GoogleCastReceiverVolume(level: level.clamp(0.0, 1.0)));
+
+  void _setVolume(GoogleCastReceiverVolume volume) {
+    final payload = volume.toJson();
+    if (payload.isEmpty) return;
+    sendControlMessage("SET_VOLUME", {"volume": payload});
+  }
+
+  // ---- jellyfin-chromecast commands ----
+  // https://github.com/jellyfin/jellyfin-chromecast/blob/f8e263eaf02b57e495330f5022b0e6b58918928b/src/components/commandHandler.ts#L27
+
+  void identify() => sendMessage("Identify");
+
+  void playNow(List<GoogleCastMediaItem> items, {int? startPositionTicks}) {
+    final options = <String, dynamic>{
+      "items": items.map((e) => e.toJson()).toList(),
+      if (startPositionTicks != null && startPositionTicks > 0) "startPositionTicks": startPositionTicks,
+    };
+    sendMessage("PlayNow", options);
+  }
+
+  void playNext(List<GoogleCastMediaItem> items) => _loadMedia("PlayNext", items);
+
+  void playLast(List<GoogleCastMediaItem> items) => _loadMedia("PlayLast", items);
+
+  void shuffle(GoogleCastMediaItem item) => _loadMedia("Shuffle", [item]);
+
+  void instantMix(GoogleCastMediaItem item) => _loadMedia("InstantMix", [item]);
+
+  void _loadMedia(String command, List<GoogleCastMediaItem> items) {
+    sendMessage(command, {"items": items.map((e) => e.toJson()).toList()});
+  }
+
+  /// Seeks to [seconds] on the receiver.
+  /// `commandHandler.ts` multiplies `options.position` by `TicksPerSecond`.
+  void seek(double seconds) => sendMessage("Seek", {"position": seconds});
+
+  void pause() => sendMessage("Pause");
+
+  void unpause() => sendMessage("Unpause");
+
+  void togglePause() => sendMessage("PlayPause");
+
+  void stop() => sendMessage("Stop");
+
+  void nextTrack() => sendMessage("NextTrack");
+
+  void previousTrack() => sendMessage("PreviousTrack");
+
+  /// Sets repeat mode (`"RepeatNone"`, `"RepeatAll"`, `"RepeatOne"`).
+  void setRepeatMode(String repeatMode) => sendMessage("SetRepeatMode", {"RepeatMode": repeatMode});
+
+  void _log(String message) {
+    _logger.fine('[${_session?.sessionId} on "${_device?.friendlyName}"]: $message');
+  }
+}

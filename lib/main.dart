@@ -57,6 +57,7 @@ import 'package:finamp/services/offline_listen_helper.dart';
 import 'package:finamp/services/playback_history_service.dart';
 import 'package:finamp/services/playon_service.dart';
 import 'package:finamp/services/queue_service.dart';
+import 'package:finamp/services/google_cast.dart';
 import 'package:finamp/services/remote_session_service.dart';
 import 'package:finamp/services/theme_provider.dart';
 import 'package:finamp/services/tray_service.dart';
@@ -509,6 +510,7 @@ Future<void> _setupPlaybackServices() async {
   var queueService = QueueService();
   GetIt.instance.registerSingleton(queueService);
   audioHandler.onQueueServiceAvailable(); // breaking circular dependency
+  GetIt.instance.registerSingleton(GoogleCast());
   GetIt.instance.registerSingleton(RemoteSessionService());
   GetIt.instance.registerSingleton(PlaybackHistoryService());
   GetIt.instance.registerSingleton(AudioServiceHelper());

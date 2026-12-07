@@ -1,15 +1,19 @@
 import 'dart:async';
 
+import 'package:cast_plus/cast.dart';
 import 'package:collection/collection.dart';
 import 'package:finamp/components/global_snackbar.dart';
+import 'package:finamp/extensions/cast_extensions.dart';
 import 'package:finamp/l10n/app_localizations.dart';
 import 'package:finamp/models/finamp_models.dart';
 import 'package:finamp/models/jellyfin_models.dart';
 import 'package:finamp/services/finamp_settings_helper.dart';
+import 'package:finamp/services/google_cast.dart';
 import 'package:finamp/services/jellyfin_api_helper.dart';
 import 'package:finamp/services/music_player_background_task.dart';
 import 'package:finamp/services/playon_service.dart';
 import 'package:finamp/services/queue_service.dart';
+import 'package:finamp/services/remote_playback_backend.dart';
 import 'package:get_it/get_it.dart';
 import 'package:logging/logging.dart';
 import 'package:rxdart/rxdart.dart';
@@ -84,6 +88,9 @@ class RemoteSessionService {
   static const int _maxTracksPerPlayNow = 150;
 
   String? _activeSessionId;
+  RemotePlaybackBackend? _activeBackend;
+  StreamSubscription<SessionInfo>? _backendStateSubscription;
+  StreamSubscription<void>? _backendDisconnectSubscription;
   StreamSubscription<List<SessionInfo>>? _sessionsSubscription;
   final _sessionStream = BehaviorSubject<SessionInfo?>.seeded(null);
 
@@ -175,6 +182,16 @@ class RemoteSessionService {
   /// Whether we are currently controlling a remote session.
   bool get isRemote => _activeSessionId != null;
 
+  /// Whether the active remote target is a Google Cast device.
+  bool get isGoogleCast => _activeBackend is GoogleCastRemoteBackend;
+
+  /// The active Google Cast device id (mDNS service name), or null if not
+  /// casting to a Google Cast device.
+  String? get activeCastDeviceId {
+    final backend = _activeBackend;
+    return backend is GoogleCastRemoteBackend ? backend.device.id : null;
+  }
+
   /// The id of the session we are controlling, or null if local.
   String? get activeSessionId => _activeSessionId;
 
@@ -261,6 +278,7 @@ class RemoteSessionService {
       } catch (e) {
         _log.warning("Failed to pause previous remote session $_activeSessionId: $e");
       }
+      await _teardownBackend();
     } else if (wasPlaying) {
       await _audioHandler.pause(disableFade: true, localOnly: true);
     }
@@ -309,6 +327,86 @@ class RemoteSessionService {
     _startMonitoring();
     unawaited(_audioHandler.refreshPlaybackStateAndMediaNotification());
     return adoptionResult;
+  }
+
+  /// Connects to a Google Cast [device] via the pure-Dart [GoogleCast] service
+  /// and hands off the current local queue (Finamp-driven Cast).
+  Future<void> connectGoogleCast(CastDevice device) async {
+    _log.info("Connecting to Google Cast device ${device.friendlyName} (${device.id})");
+
+    final wasPlaying = !_audioHandler.paused;
+    final localPosition = _audioHandler.playbackPosition;
+
+    if (isRemote) {
+      try {
+        await pause();
+      } catch (e) {
+        _log.warning("Failed to pause previous remote session $_activeSessionId: $e");
+      }
+      _stopMonitoring();
+      await _teardownBackend();
+    } else if (wasPlaying) {
+      await _audioHandler.pause(disableFade: true, localOnly: true);
+    }
+
+    _connectedViaMigrate = true;
+    _preConnectQueue = _queueService.captureQueueSnapshot();
+
+    final googleCast = GetIt.instance<GoogleCast>();
+    try {
+      await googleCast.connect(device);
+    } catch (e) {
+      _log.severe("Connecting to Google Cast device ${device.friendlyName} failed", e);
+      _teardown();
+      unawaited(_audioHandler.refreshPlaybackStateAndMediaNotification());
+      rethrow;
+    }
+
+    final backend = GoogleCastRemoteBackend(googleCast: googleCast, device: device);
+    _activeBackend = backend;
+    _activeSessionId = backend.id;
+    _activeSupportedCommands = backend.supportedCommands;
+    _lastKnownPositionTicks = null;
+    _lastKnownItemId = null;
+    _settleDeadline = null;
+    _suppressAdoptUntil = DateTime.fromMillisecondsSinceEpoch(0);
+    _seededVolumeLevel = backend.initialVolumeLevel;
+    _sessionStream.add(backend.buildInitialSessionInfo());
+
+    _backendStateSubscription = backend.stateStream.listen(_applySessionUpdate);
+    _backendDisconnectSubscription = backend.onDisconnected.listen((_) => _handleBackendDisconnected());
+
+    try {
+      if (_queueService.getQueue().currentTrack != null) {
+        await pushQueueToRemote(startPosition: localPosition);
+      }
+    } catch (e) {
+      _log.severe("Failed to push initial queue to Google Cast device ${device.friendlyName}", e);
+      _teardown();
+      unawaited(_audioHandler.refreshPlaybackStateAndMediaNotification());
+      rethrow;
+    }
+
+    unawaited(_audioHandler.refreshPlaybackStateAndMediaNotification());
+  }
+
+  void _handleBackendDisconnected() {
+    if (!isRemote) return;
+    _log.warning("Remote backend $_activeSessionId disconnected unexpectedly; falling back to local");
+    GlobalSnackbar.message((context) => AppLocalizations.of(context)!.playOnRemoteDeviceDisconnected);
+    unawaited(disconnect(pauseRemote: false));
+  }
+
+  Future<void> _teardownBackend() async {
+    unawaited(_backendStateSubscription?.cancel());
+    _backendStateSubscription = null;
+    unawaited(_backendDisconnectSubscription?.cancel());
+    _backendDisconnectSubscription = null;
+    final backend = _activeBackend;
+    _activeBackend = null;
+    if (backend != null) {
+      await backend.disconnect();
+    }
   }
 
   /// Stops controlling the remote session and returns control to local
@@ -438,6 +536,7 @@ class RemoteSessionService {
 
   void _teardown() {
     _stopMonitoring();
+    unawaited(_teardownBackend());
     _settleRefreshTimer?.cancel();
     _settleRefreshTimer = null;
     _activeSessionId = null;
@@ -1076,7 +1175,18 @@ class RemoteSessionService {
   Future<void> sendItemsToRemoteQueue(List<BaseItemId> itemIds, {required bool asNext}) {
     final sessionId = _activeSessionId;
     if (sessionId == null || itemIds.isEmpty) return Future.value();
+    final backend = _activeBackend;
     final send = _additionSendChain.then((_) async {
+      if (backend != null) {
+        final queueItems = {
+          for (final entry in _queueService.getQueue().fullQueue) _normalizeId(entry.baseItemId.raw): entry.baseItem,
+        };
+        final items = itemIds.map((id) => queueItems[_normalizeId(id.raw)]).whereType<BaseItemDto>().toList();
+        for (final chunk in items.slices(_maxItemsPerPlayRequest)) {
+          await backend.sendItems(chunk, asNext: asNext);
+        }
+        return;
+      }
       for (final chunk in itemIds.slices(_maxItemsPerPlayRequest)) {
         await _jellyfinApiHelper.sendPlayToSession(
           sessionId: sessionId,
@@ -1142,17 +1252,24 @@ class RemoteSessionService {
     _lastKnownItemId = window.first.baseItemId.raw;
     _lastKnownPositionTicks = (startPosition ?? Duration.zero).inMilliseconds * _ticksPerMillisecond;
     _log.info("Sending ${itemIds.length} queue items to remote session $sessionId, startPosition=$startPosition");
+    final backend = _activeBackend;
     try {
-      await _jellyfinApiHelper.sendPlayToSession(
-        sessionId: sessionId,
-        itemIds: itemIds,
-        startPositionTicks: startPosition == null ? null : startPosition.inMilliseconds * _ticksPerMillisecond,
-      );
+      if (backend != null) {
+        await backend.playQueue(window, startPosition: startPosition);
+      } else {
+        await _jellyfinApiHelper.sendPlayToSession(
+          sessionId: sessionId,
+          itemIds: itemIds,
+          startPositionTicks: startPosition == null ? null : startPosition.inMilliseconds * _ticksPerMillisecond,
+        );
+      }
     } catch (e) {
       _settleDeadline = null;
       rethrow;
     }
-    _scheduleSettleRefresh();
+    if (backend == null) {
+      _scheduleSettleRefresh();
+    }
     // Present the optimistic post-push state right away instead of after the
     // next remote update.
     unawaited(_audioHandler.refreshPlaybackStateAndMediaNotification());
@@ -1165,6 +1282,11 @@ class RemoteSessionService {
       FinampLoopMode.one => "RepeatOne",
       FinampLoopMode.none => "RepeatNone",
     };
+    final backend = _activeBackend;
+    if (backend != null) {
+      await backend.setRepeatMode(repeatMode);
+      return;
+    }
     await _sendGeneralCommand("SetRepeatMode", arguments: {"RepeatMode": repeatMode});
   }
 
@@ -1208,7 +1330,12 @@ class RemoteSessionService {
       while (_queuedVolumeLevel != null) {
         final level = _queuedVolumeLevel!;
         _queuedVolumeLevel = null;
-        await _sendGeneralCommand("SetVolume", arguments: {"Volume": level.toString()});
+        final backend = _activeBackend;
+        if (backend != null) {
+          await backend.setVolume(level);
+        } else {
+          await _sendGeneralCommand("SetVolume", arguments: {"Volume": level.toString()});
+        }
         if (_pendingVolumeLevel != null) {
           _pendingVolumeUntil = DateTime.now().add(_volumeHoldDuration);
         }
@@ -1270,11 +1397,15 @@ class RemoteSessionService {
   Future<void> playPause() {
     final playing = remotePlaybackState?.playing;
     if (playing != null) _presentPlaying(!playing);
+    final backend = _activeBackend;
+    if (backend != null) return backend.playPause();
     return _sendCommand("PlayPause");
   }
 
   Future<void> pause() {
     _presentPlaying(false);
+    final backend = _activeBackend;
+    if (backend != null) return backend.pause();
     return _sendCommand("Pause");
   }
 
@@ -1285,12 +1416,14 @@ class RemoteSessionService {
       return pushQueueToRemote(startPosition: _audioHandler.playbackPosition);
     }
     _presentPlaying(true);
+    final backend = _activeBackend;
+    if (backend != null) return backend.unpause();
     return _sendCommand("Unpause");
   }
 
-  Future<void> next() => _sendCommand("NextTrack");
-  Future<void> previous() => _sendCommand("PreviousTrack");
-  Future<void> stop() => _sendCommand("Stop");
+  Future<void> next() => _activeBackend?.next() ?? _sendCommand("NextTrack");
+  Future<void> previous() => _activeBackend?.previous() ?? _sendCommand("PreviousTrack");
+  Future<void> stop() => _activeBackend?.stop() ?? _sendCommand("Stop");
 
   Future<void> seek(Duration position) {
     // Optimistically move the mirrored position so the progress bar doesn't
@@ -1302,6 +1435,8 @@ class RemoteSessionService {
       _sessionStream.add(session);
       _audioHandler.refreshPlaybackStateAndMediaNotification();
     }
+    final backend = _activeBackend;
+    if (backend != null) return backend.seek(position);
     return _sendCommand("Seek", seekPositionTicks: position.inMilliseconds * _ticksPerMillisecond);
   }
 }
