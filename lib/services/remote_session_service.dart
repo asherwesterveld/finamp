@@ -7,6 +7,7 @@ import 'package:finamp/extensions/cast_extensions.dart';
 import 'package:finamp/l10n/app_localizations.dart';
 import 'package:finamp/models/finamp_models.dart';
 import 'package:finamp/models/jellyfin_models.dart';
+import 'package:finamp/services/default_media_cast_backend.dart';
 import 'package:finamp/services/finamp_settings_helper.dart';
 import 'package:finamp/services/google_cast.dart';
 import 'package:finamp/services/jellyfin_api_helper.dart';
@@ -183,13 +184,16 @@ class RemoteSessionService {
   bool get isRemote => _activeSessionId != null;
 
   /// Whether the active remote target is a Google Cast device.
-  bool get isGoogleCast => _activeBackend is GoogleCastRemoteBackend;
+  bool get isGoogleCast =>
+      _activeBackend is GoogleCastRemoteBackend || _activeBackend is DefaultMediaCastBackend;
 
   /// The active Google Cast device id (mDNS service name), or null if not
   /// casting to a Google Cast device.
   String? get activeCastDeviceId {
     final backend = _activeBackend;
-    return backend is GoogleCastRemoteBackend ? backend.device.id : null;
+    if (backend is GoogleCastRemoteBackend) return backend.device.id;
+    if (backend is DefaultMediaCastBackend) return backend.device.id;
+    return null;
   }
 
   /// The id of the session we are controlling, or null if local.
@@ -359,7 +363,11 @@ class RemoteSessionService {
     final googleCast = GetIt.instance<GoogleCast>();
     late final CastConnectOutcome outcome;
     try {
-      outcome = await googleCast.connect(device);
+      outcome = await googleCast.connect(
+        device,
+        appIdOverride: defaultMediaReceiverAppId,
+        sendIdentify: false,
+      );
     } catch (e) {
       _log.severe("Connecting to Google Cast device ${device.friendlyName} failed", e);
       _teardown();
@@ -367,7 +375,7 @@ class RemoteSessionService {
       rethrow;
     }
 
-    final backend = GoogleCastRemoteBackend(googleCast: googleCast, device: device);
+    final backend = DefaultMediaCastBackend(googleCast: googleCast, device: device);
     _activeBackend = backend;
     _activeSessionId = backend.id;
     _activeSupportedCommands = backend.supportedCommands;
