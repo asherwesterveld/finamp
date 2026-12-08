@@ -197,13 +197,13 @@ packages:
     source: hosted
     version: "6.0.2"
   bonsoir_darwin:
-    dependency: transitive
+    dependency: "direct overridden"
     description:
       name: bonsoir_darwin
-      sha256: d62fd62ed433aa09ec99f71f95dae53ffa0adf788c9051ff3d6b903463045d3c
+      sha256: e242a03a019fd474be657715826cfc13e43d02c88e46ec5611a20b9d4f72854d
       url: "https://pub.dev"
     source: hosted
-    version: "6.1.0"
+    version: "6.0.1"
   bonsoir_linux:
     dependency: transitive
     description:
