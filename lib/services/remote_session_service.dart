@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:cast_plus/cast.dart';
 import 'package:collection/collection.dart';
@@ -15,6 +16,7 @@ import 'package:finamp/services/music_player_background_task.dart';
 import 'package:finamp/services/playon_service.dart';
 import 'package:finamp/services/queue_service.dart';
 import 'package:finamp/services/remote_playback_backend.dart';
+import 'package:flutter/services.dart';
 import 'package:get_it/get_it.dart';
 import 'package:logging/logging.dart';
 import 'package:rxdart/rxdart.dart';
@@ -64,6 +66,61 @@ enum QueueAdoptionResult {
 /// This is the inverse of [PlayOnService], which handles the controllee side
 /// (receiving commands).
 class RemoteSessionService {
+  RemoteSessionService() {
+    if (Platform.isAndroid) {
+      _outputSwitcherChannel.setMethodCallHandler(_handleAndroidRouteCallback);
+    }
+  }
+
+  static const _outputSwitcherChannel = MethodChannel("com.unicornsonlsd.finamp/output_switcher");
+
+  String? _lastAndroidRouteId;
+  String? _lastAndroidRouteName;
+  int? _lastAndroidRouteVolume;
+
+  Future<void> _handleAndroidRouteCallback(MethodCall call) async {
+    switch (call.method) {
+      case "onSystemRemoteVolumeChanged":
+        final args = call.arguments;
+        final volume = args is Map ? args["volume"] : null;
+        if (volume is num && isRemote) {
+          unawaited(setVolume(volume.toDouble() / 100.0));
+        }
+      case "onSystemRemoteReleased":
+        if (isRemote) {
+          unawaited(disconnect());
+        }
+    }
+  }
+
+  void _syncAndroidRemoteRoute({SessionInfo? session}) {
+    if (!Platform.isAndroid) return;
+    final id = _activeSessionId;
+    if (id == null) {
+      if (_lastAndroidRouteId != null) {
+        _lastAndroidRouteId = null;
+        _lastAndroidRouteName = null;
+        _lastAndroidRouteVolume = null;
+        unawaited(_outputSwitcherChannel.invokeMethod<void>("clearRemoteOutputRoute").catchError((Object _) {}));
+      }
+      return;
+    }
+    final s = session ?? _sessionStream.valueOrNull;
+    final name = _activeBackend?.deviceName ?? s?.deviceName ?? s?.client ?? "Remote Device";
+    final volume = ((remoteVolume ?? 0.5).clamp(0.0, 1.0) * 100).round();
+    if (_lastAndroidRouteId == id && _lastAndroidRouteName == name && _lastAndroidRouteVolume == volume) {
+      return;
+    }
+    _lastAndroidRouteId = id;
+    _lastAndroidRouteName = name;
+    _lastAndroidRouteVolume = volume;
+    unawaited(
+      _outputSwitcherChannel
+          .invokeMethod<void>("setRemoteOutputRoute", {"id": id, "name": name, "volume": volume})
+          .catchError((Object _) {}),
+    );
+  }
+
   final _log = Logger("RemoteSessionService");
   final _jellyfinApiHelper = GetIt.instance<JellyfinApiHelper>();
 
@@ -331,6 +388,7 @@ class RemoteSessionService {
     }
 
     _startMonitoring();
+    _syncAndroidRemoteRoute(session: session);
     unawaited(_audioHandler.refreshPlaybackStateAndMediaNotification());
     return adoptionResult;
   }
@@ -409,6 +467,7 @@ class RemoteSessionService {
       rethrow;
     }
 
+    _syncAndroidRemoteRoute(session: initialSession);
     unawaited(_audioHandler.refreshPlaybackStateAndMediaNotification());
   }
 
@@ -600,6 +659,7 @@ class RemoteSessionService {
     _preConnectQueue = null;
     _connectedViaMigrate = false;
     _sessionStream.add(null);
+    _syncAndroidRemoteRoute();
   }
 
   // ---- monitoring ----
@@ -763,6 +823,7 @@ class RemoteSessionService {
     );
     _applyPendingVolume(session);
     _sessionStream.add(session);
+    _syncAndroidRemoteRoute(session: session);
 
     unawaited(_syncFromRemote(session));
 
@@ -1347,6 +1408,7 @@ class RemoteSessionService {
     _pendingVolumeLevel = level;
     _pendingVolumeUntil = DateTime.now().add(_volumeHoldDuration);
     _queuedVolumeLevel = level;
+    _syncAndroidRemoteRoute();
     return _flushVolume();
   }
 

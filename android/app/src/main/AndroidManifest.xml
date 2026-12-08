@@ -76,6 +76,14 @@
       </intent-filter>
     </service>
 
+    <service
+        android:name=".FinampMediaRoute2ProviderService"
+        android:exported="true">
+      <intent-filter>
+        <action android:name="android.media.MediaRoute2ProviderService" />
+      </intent-filter>
+    </service>
+
     <receiver android:name="com.ryanheise.audioservice.MediaButtonReceiver" android:exported="true">
       <intent-filter>
         <action android:name="android.intent.action.MEDIA_BUTTON" android:exported="true"/>

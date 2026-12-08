@@ -3,8 +3,11 @@ package com.unicornsonlsd.finamp
 import android.app.UiModeManager
 import android.content.Intent
 import android.content.Intent.CATEGORY_APP_MUSIC
+import android.media.MediaRouter2
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.MediaStore.INTENT_ACTION_MUSIC_PLAYER
 import android.provider.Settings
 import android.system.ErrnoException
@@ -45,12 +48,28 @@ class MainActivity : AudioServiceActivity() {
     }
 
     private lateinit var mediaRouter: MediaRouter
+    private var mediaRouter2Bridge: FinampMediaRouter2Bridge? = null
+    private var outputSwitcherChannel: MethodChannel? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         updateIntent(intent)
         super.onCreate(savedInstanceState)
 
         mediaRouter = MediaRouter.getInstance(this)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            mediaRouter2Bridge = FinampMediaRouter2Bridge(
+                MediaRouter2.getInstance(this),
+                mainExecutor,
+            )
+        }
+    }
+
+    override fun onDestroy() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            FinampMediaRoute2ProviderService.listener = null
+            mediaRouter2Bridge?.dispose()
+        }
+        super.onDestroy()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -188,18 +207,51 @@ class MainActivity : AudioServiceActivity() {
                 }
             }
         }
-        MethodChannel(
+        val channel = MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
             OUTPUT_SWITCHER_CHANNEL,
-        ).setMethodCallHandler { call, result ->
+        )
+        outputSwitcherChannel = channel
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val mainHandler = Handler(Looper.getMainLooper())
+            FinampMediaRoute2ProviderService.listener = object : FinampMediaRoute2ProviderService.Listener {
+                override fun onSystemRemoteVolumeChanged(volume: Int) {
+                    mainHandler.post {
+                        channel.invokeMethod("onSystemRemoteVolumeChanged", mapOf("volume" to volume))
+                    }
+                }
+
+                override fun onSystemRemoteReleased() {
+                    mainHandler.post {
+                        channel.invokeMethod("onSystemRemoteReleased", null)
+                    }
+                }
+            }
+        }
+        channel.setMethodCallHandler { call, result ->
             Log.d(OUTPUT_SWITCHER_CHANNEL_LOG_TAG, "Calling method: '${call.method}'")
             when (call.method) {
                 "showOutputSwitcherDialog" -> {
                     showOutputSwitcherDialog()
                     result.success(null)
                 }
+                "setRemoteOutputRoute" -> {
+                    val id = call.argument<String>("id")
+                    val name = call.argument<String>("name")
+                    val volume = call.argument<Int>("volume") ?: 50
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && id != null && name != null) {
+                        mediaRouter2Bridge?.activateRemoteRoute(id, name, volume)
+                    }
+                    result.success(null)
+                }
+                "clearRemoteOutputRoute" -> {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        mediaRouter2Bridge?.clearRemoteRoute()
+                    }
+                    result.success(null)
+                }
                 "getRoutes" -> {
-                    val routes = mediaRouter.routes
+                    val routes = mediaRouter.routes.filter { it.provider.packageName != packageName }
                     routes.log()
                     result.success(routes.map { route ->
                         mapOf(
