@@ -1313,10 +1313,20 @@ class RemoteSessionService {
 
   /// Re-sends the queue to the remote, continuing the current track at the
   /// current position. Used for queue changes that have no incremental remote
-  /// command (remove, reorder).
+  /// command (remove, reorder, shuffle). Backends that support incremental
+  /// upcoming-queue updates (e.g. Cast Default Media Receiver `QUEUE_REMOVE` +
+  /// `QUEUE_INSERT`) update in place without interrupting the playing track.
   Future<void> resyncQueueToRemote() async {
     if (!isRemote) return;
-    final currentIndex = _queueService.getQueue().previousTracks.length;
+    final queueInfo = _queueService.getQueue();
+    final currentIndex = queueInfo.previousTracks.length;
+    final backend = _activeBackend;
+    if (backend != null && currentIndex < queueInfo.fullQueue.length) {
+      final upcoming = queueInfo.fullQueue.skip(currentIndex + 1).map((e) => e.baseItem).toList();
+      if (await backend.replaceUpcomingQueue(upcoming)) {
+        return;
+      }
+    }
     await _playQueueFromIndex(currentIndex, startPosition: remotePlaybackState?.position);
   }
 

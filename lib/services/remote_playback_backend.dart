@@ -45,6 +45,11 @@ abstract class RemotePlaybackBackend {
 
   Future<void> playQueue(List<FinampQueueItem> items, {Duration? startPosition});
 
+  /// Replaces only the upcoming items (after the currently playing track)
+  /// without interrupting the active track. Returns `true` if supported and
+  /// applied incrementally, or `false` to fall back to re-sending [playQueue].
+  Future<bool> replaceUpcomingQueue(List<BaseItemDto> upcomingItems) async => false;
+
   Future<void> sendItems(List<BaseItemDto> items, {required bool asNext});
 
   Future<void> playPause();
@@ -358,6 +363,9 @@ class GoogleCastRemoteBackend implements RemotePlaybackBackend {
     // settling/loading state at startPosition until the Cast receiver actually
     // reports PLAYING / playbackstart.
   }
+
+  @override
+  Future<bool> replaceUpcomingQueue(List<BaseItemDto> upcomingItems) async => false;
 
   @override
   Future<void> sendItems(List<BaseItemDto> items, {required bool asNext}) async {
