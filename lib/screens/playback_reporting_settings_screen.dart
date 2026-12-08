@@ -5,7 +5,10 @@ import 'package:finamp/components/PlaybackReportingSettingsScreen/discord_rpc_ic
 import 'package:finamp/components/PlaybackReportingSettingsScreen/enabled_discord_rpc.dart';
 import 'package:finamp/l10n/app_localizations.dart';
 import 'package:finamp/services/finamp_settings_helper.dart';
+import 'package:finamp/services/google_cast.dart';
+import 'package:finamp/services/remote_session_service.dart';
 import 'package:flutter/material.dart';
+import 'package:get_it/get_it.dart';
 
 import '../components/PlaybackReportingSettingsScreen/enable_playon_toggle.dart';
 import '../components/PlaybackReportingSettingsScreen/periodic_playback_session_update_frequency_editor.dart';
@@ -41,6 +44,7 @@ class _PlaybackReportingSettingsScreenState extends State<PlaybackReportingSetti
         padding: const EdgeInsets.only(bottom: 200.0),
         children: [
           const EnablePlayonToggle(),
+          const _GoogleCastReceiverModeToggle(),
           const PeriodicPlaybackSessionUpdateFrequencyEditor(),
           const ReportQueueToServerToggle(),
           const PlayOnStaleDelayEditor(),
@@ -50,6 +54,40 @@ class _PlaybackReportingSettingsScreenState extends State<PlaybackReportingSetti
           if (hasRpcSupport) const DiscordRpcIconSelector(),
         ],
       ),
+    );
+  }
+}
+
+class _GoogleCastReceiverModeToggle extends StatelessWidget {
+  const _GoogleCastReceiverModeToggle();
+
+  @override
+  Widget build(BuildContext context) {
+    final googleCast = GetIt.instance<GoogleCast>();
+    return ValueListenableBuilder<GoogleCastReceiverMode>(
+      valueListenable: googleCast.receiverMode,
+      builder: (context, mode, _) {
+        final useDefault = mode == GoogleCastReceiverMode.defaultMediaReceiver;
+        return SwitchListTile.adaptive(
+          title: const Text("Google Cast: Default Media Receiver (CC1AD845)"),
+          subtitle: Text(
+            useDefault
+                ? "Fast connect (<0.5s) & native Cast queue via CC1AD845. Turn off to use Jellyfin Cast receiver (F007D354)."
+                : "Using Jellyfin Cast receiver (F007D354) — branded screen & Jellyfin Dashboard session.",
+          ),
+          value: useDefault,
+          onChanged: (value) async {
+            final nextMode = value
+                ? GoogleCastReceiverMode.defaultMediaReceiver
+                : GoogleCastReceiverMode.jellyfinReceiver;
+            final remote = GetIt.instance<RemoteSessionService>();
+            if (remote.isGoogleCast) {
+              await remote.disconnect();
+            }
+            await googleCast.setReceiverMode(nextMode);
+          },
+        );
+      },
     );
   }
 }

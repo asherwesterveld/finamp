@@ -361,12 +361,13 @@ class RemoteSessionService {
     _preConnectQueue = _queueService.captureQueueSnapshot();
 
     final googleCast = GetIt.instance<GoogleCast>();
+    final useDefaultReceiver = googleCast.receiverMode.value == GoogleCastReceiverMode.defaultMediaReceiver;
     late final CastConnectOutcome outcome;
     try {
       outcome = await googleCast.connect(
         device,
-        appIdOverride: defaultMediaReceiverAppId,
-        sendIdentify: false,
+        appIdOverride: useDefaultReceiver ? defaultMediaReceiverAppId : null,
+        sendIdentify: !useDefaultReceiver,
       );
     } catch (e) {
       _log.severe("Connecting to Google Cast device ${device.friendlyName} failed", e);
@@ -375,7 +376,9 @@ class RemoteSessionService {
       rethrow;
     }
 
-    final backend = DefaultMediaCastBackend(googleCast: googleCast, device: device);
+    final RemotePlaybackBackend backend = useDefaultReceiver
+        ? DefaultMediaCastBackend(googleCast: googleCast, device: device)
+        : GoogleCastRemoteBackend(googleCast: googleCast, device: device);
     _activeBackend = backend;
     _activeSessionId = backend.id;
     _activeSupportedCommands = backend.supportedCommands;
@@ -384,7 +387,10 @@ class RemoteSessionService {
     _settleDeadline = null;
     _suppressAdoptUntil = DateTime.fromMillisecondsSinceEpoch(0);
     _seededVolumeLevel = backend.initialVolumeLevel;
-    _sessionStream.add(backend.buildInitialSessionInfo());
+    final initialSession = backend is DefaultMediaCastBackend
+        ? backend.buildInitialSessionInfo()
+        : (backend as GoogleCastRemoteBackend).buildInitialSessionInfo();
+    _sessionStream.add(initialSession);
 
     _backendStateSubscription = backend.stateStream.listen(_applySessionUpdate);
     _backendDisconnectSubscription = backend.onDisconnected.listen((_) => _handleBackendDisconnected());

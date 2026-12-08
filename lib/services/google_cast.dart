@@ -9,8 +9,10 @@ import 'package:finamp/services/finamp_settings_helper.dart';
 import 'package:finamp/services/finamp_user_helper.dart';
 import 'package:finamp/services/jellyfin_api.dart';
 import 'package:finamp/services/jellyfin_api_helper.dart';
+import 'package:flutter/foundation.dart';
 import 'package:get_it/get_it.dart';
 import 'package:logging/logging.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 // https://github.com/jellyfin/jellyfin/blob/0e73a56a457cd5b91673da2e42304066aadffbdb/Jellyfin.Server/Migrations/Routines/AddDefaultCastReceivers.cs#L29
 const defaultCastAppId = "F007D354";
@@ -25,9 +27,47 @@ const ticksPerSecond = 10000000;
 /// already-running session on the speaker.
 enum CastConnectOutcome { launched, rejoined }
 
+/// Receiver app mode for comparing Google Cast's built-in Default Media
+/// Receiver (`CC1AD845`) vs. Jellyfin's custom web receiver (`F007D354`).
+enum GoogleCastReceiverMode { defaultMediaReceiver, jellyfinReceiver }
+
 /// Manages pure-Dart Google Cast sessions communicating with the
 /// `jellyfin-chromecast` receiver app via `cast_plus`.
 class GoogleCast {
+  GoogleCast() {
+    unawaited(_loadReceiverMode());
+  }
+
+  static const _receiverModePrefKey = "finamp_google_cast_receiver_mode";
+
+  final ValueNotifier<GoogleCastReceiverMode> receiverMode = ValueNotifier(
+    GoogleCastReceiverMode.defaultMediaReceiver,
+  );
+
+  Future<void> _loadReceiverMode() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(_receiverModePrefKey);
+      if (raw == GoogleCastReceiverMode.jellyfinReceiver.name) {
+        receiverMode.value = GoogleCastReceiverMode.jellyfinReceiver;
+      } else if (raw == GoogleCastReceiverMode.defaultMediaReceiver.name) {
+        receiverMode.value = GoogleCastReceiverMode.defaultMediaReceiver;
+      }
+    } catch (e) {
+      _logger.warning("Failed to load Google Cast receiver mode preference: $e");
+    }
+  }
+
+  Future<void> setReceiverMode(GoogleCastReceiverMode mode) async {
+    receiverMode.value = mode;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_receiverModePrefKey, mode.name);
+    } catch (e) {
+      _logger.warning("Failed to save Google Cast receiver mode preference: $e");
+    }
+  }
+
   final CastSessionManager _sessionManager = CastSessionManager();
   final Logger _logger = Logger("GoogleCast");
 
