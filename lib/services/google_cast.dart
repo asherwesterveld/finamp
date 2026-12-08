@@ -338,6 +338,15 @@ class GoogleCast {
     return _receiverStatusStream!.map((payload) => payload.volume);
   }
 
+  /// Streams raw `MEDIA_STATUS` payloads from the Cast media namespace so
+  /// callers can observe exact `PLAYING`/`BUFFERING`/`PAUSED`/`IDLE` state
+  /// transitions and `currentTime` without waiting for Jellyfin's slower
+  /// `playbackprogress` timer.
+  Stream<GoogleCastPayload> subscribeMediaStatus() {
+    if (_messageStream == null) throw StateError("NOT_READY");
+    return _messageStream!.where((payload) => payload["type"] == "MEDIA_STATUS");
+  }
+
   // ref: https://github.com/jellyfin/jellyfin-chromecast/blob/f8e263eaf02b57e495330f5022b0e6b58918928b/src/components/jellyfinActions.ts#L95
   Stream<GoogleCastPlaybackProgress> subscribePlayback() {
     if (_messageStream == null) throw StateError("NOT_READY");

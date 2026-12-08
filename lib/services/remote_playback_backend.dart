@@ -93,6 +93,7 @@ class GoogleCastRemoteBackend implements RemotePlaybackBackend {
   final _disconnectController = StreamController<void>.broadcast();
 
   StreamSubscription<GoogleCastPlaybackProgress>? _playbackSub;
+  StreamSubscription<GoogleCastPayload>? _mediaStatusSub;
   StreamSubscription<GoogleCastReceiverVolume>? _volumeSub;
   StreamSubscription<void>? _disconnectSub;
 
@@ -102,6 +103,7 @@ class GoogleCastRemoteBackend implements RemotePlaybackBackend {
   bool _isMuted = false;
   int? _volumeLevel;
   String? _repeatMode;
+  bool _awaitingPlayConfirmation = false;
   bool _disposed = false;
 
   CastDevice get device => _device;
@@ -151,6 +153,11 @@ class GoogleCastRemoteBackend implements RemotePlaybackBackend {
       onError: (Object e) => _log.warning("Cast playback stream error: $e"),
     );
 
+    _mediaStatusSub = _googleCast.subscribeMediaStatus().listen(
+      _handleMediaStatus,
+      onError: (Object e) => _log.warning("Cast media status stream error: $e"),
+    );
+
     _volumeSub = _googleCast.subscribeVolume().listen(
       _handleVolumeUpdate,
       onError: (Object e) => _log.warning("Cast volume stream error: $e"),
@@ -165,6 +172,18 @@ class GoogleCastRemoteBackend implements RemotePlaybackBackend {
 
   void _handlePlaybackProgress(GoogleCastPlaybackProgress progress) {
     if (_disposed) return;
+
+    // While waiting for a newly pushed queue to actually start playing on the
+    // Cast receiver, ignore stale playbackstop / volumechange echoes (which
+    // report PositionTicks: 0 and would prematurely clear the settling spinner
+    // or reset the handoff position to 0:00).
+    if (_awaitingPlayConfirmation) {
+      if (progress.volumeLevel != null) _volumeLevel = progress.volumeLevel;
+      if (progress.repeatMode != null) _repeatMode = progress.repeatMode;
+      final isRealStart = progress.eventType == "playbackstart" || progress.eventType == "playbackprogress";
+      if (!isRealStart) return;
+      _awaitingPlayConfirmation = false;
+    }
 
     if (progress.eventType == "playbackstop" && progress.itemId == null) {
       _nowPlayingItem = null;
@@ -190,6 +209,41 @@ class GoogleCastRemoteBackend implements RemotePlaybackBackend {
     _emitState();
   }
 
+  void _handleMediaStatus(GoogleCastPayload payload) {
+    if (_disposed) return;
+    final statuses = payload["status"];
+    if (statuses is! List || statuses.isEmpty || statuses.first is! Map) return;
+    final status = Map<String, dynamic>.from(statuses.first as Map);
+    final playerState = status["playerState"] as String?;
+
+    // Extract itemId from media.customData if present.
+    final media = status["media"];
+    String? itemId;
+    if (media is Map) {
+      final customData = media["customData"];
+      if (customData is Map && customData["itemId"] is String) {
+        itemId = customData["itemId"] as String;
+      }
+    }
+
+    if (playerState == "PLAYING" || playerState == "PAUSED") {
+      if (itemId != null) {
+        _nowPlayingItem = _resolveLocalItem(itemId) ?? _nowPlayingItem;
+      }
+      final currentTime = status["currentTime"];
+      if (currentTime is num) {
+        _positionTicks = (currentTime * 10000000).round();
+      }
+      _isPaused = playerState == "PAUSED";
+      if (_awaitingPlayConfirmation && playerState == "PLAYING") {
+        _awaitingPlayConfirmation = false;
+      }
+      if (!_awaitingPlayConfirmation) {
+        _emitState();
+      }
+    }
+  }
+
   void _handleVolumeUpdate(GoogleCastReceiverVolume volume) {
     if (_disposed) return;
     if (volume.level != null) {
@@ -198,7 +252,12 @@ class GoogleCastRemoteBackend implements RemotePlaybackBackend {
     if (volume.muted != null) {
       _isMuted = volume.muted!;
     }
-    _emitState();
+    // Don't emit a full playback state snapshot while waiting for a pushed
+    // queue to start playing — that would clear RemoteSessionService's
+    // settling state prematurely.
+    if (!_awaitingPlayConfirmation) {
+      _emitState();
+    }
   }
 
   void _emitState() {
@@ -263,9 +322,12 @@ class GoogleCastRemoteBackend implements RemotePlaybackBackend {
     final startTicks = startPosition == null ? null : startPosition.inMilliseconds * 10000;
     _nowPlayingItem = items.first.baseItem;
     _positionTicks = startTicks ?? 0;
-    _isPaused = false;
+    _isPaused = true;
+    _awaitingPlayConfirmation = true;
     _googleCast.playNow(castItems, startPositionTicks: startTicks);
-    _emitState();
+    // Do NOT emit synthetically here: let RemoteSessionService hold its
+    // settling/loading state at startPosition until the Cast receiver actually
+    // reports PLAYING / playbackstart.
   }
 
   @override
@@ -321,6 +383,8 @@ class GoogleCastRemoteBackend implements RemotePlaybackBackend {
     _disposed = true;
     await _playbackSub?.cancel();
     _playbackSub = null;
+    await _mediaStatusSub?.cancel();
+    _mediaStatusSub = null;
     await _volumeSub?.cancel();
     _volumeSub = null;
     await _disconnectSub?.cancel();

@@ -267,7 +267,9 @@ class RemoteSessionService {
     // whichever session is active): when switching remote-to-remote this is
     // the previous remote's state, which the new session continues from.
     final wasPlaying = !_audioHandler.paused;
-    final localPosition = _audioHandler.playbackPosition;
+    final localPosition = isRemote && wasPlaying && !isSettling
+        ? _audioHandler.playbackState.value.position
+        : _audioHandler.playbackPosition;
 
     // Pause whatever is currently audible so audio never plays on both ends:
     // the previous remote when switching remote-to-remote (the local player
@@ -335,7 +337,9 @@ class RemoteSessionService {
     _log.info("Connecting to Google Cast device ${device.friendlyName} (${device.id})");
 
     final wasPlaying = !_audioHandler.paused;
-    final localPosition = _audioHandler.playbackPosition;
+    final localPosition = isRemote && wasPlaying && !isSettling
+        ? _audioHandler.playbackState.value.position
+        : _audioHandler.playbackPosition;
 
     if (isRemote) {
       try {
@@ -430,8 +434,12 @@ class RemoteSessionService {
     // last-known track, position and playing state before tearing down state
     // (pause() below mutates the mirrored playing state).
     final lastItemId = _lastKnownItemId;
-    final lastPosition = remotePlaybackState?.position;
     final wasPlaying = remotePlaybackState?.playing ?? false;
+    // Use audio_service's live interpolated position while playing so
+    // disconnect doesn't jump backwards to the last ~10s progress tick.
+    final lastPosition = (wasPlaying && !isSettling)
+        ? _audioHandler.playbackState.value.position
+        : remotePlaybackState?.position;
     final preConnectQueue = _preConnectQueue;
     final viaMigrate = _connectedViaMigrate;
 

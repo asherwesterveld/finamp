@@ -1376,7 +1376,8 @@ class MusicPlayerBackgroundTask extends BaseAudioHandler with SeekHandler, Queue
     // ("not cached"): the local buffer is meaningless for the remote stream.
     final remoteSession = _remoteSession;
     final remoteState = remoteSession?.remotePlaybackState;
-    final playing = remoteState?.playing ?? _player.playing;
+    final castLoading = remoteSession != null && remoteSession.isGoogleCast && remoteSession.isSettling;
+    final playing = castLoading ? false : (remoteState?.playing ?? _player.playing);
 
     if (mediaItem.valueOrNull?.extras?["itemJson"] != null) {
       currentItem = jellyfin_models.BaseItemDto.fromJson(
@@ -1432,7 +1433,7 @@ class MusicPlayerBackgroundTask extends BaseAudioHandler with SeekHandler, Queue
       // pushed queue is settling, remotePlaybackState reports the expected
       // post-push state optimistically instead of a loading state.
       processingState: remoteSession != null
-          ? AudioProcessingState.ready
+          ? (castLoading ? AudioProcessingState.loading : AudioProcessingState.ready)
           : const {
               ProcessingState.idle: AudioProcessingState.idle,
               ProcessingState.loading: AudioProcessingState.loading,
@@ -1445,7 +1446,7 @@ class MusicPlayerBackgroundTask extends BaseAudioHandler with SeekHandler, Queue
       // Do **not** use [event.updatePosition] or [event.bufferedPosition], since that could lead to a discontinuity in the playback position (resetting to 0) and cause incorrect history entries
       updatePosition: remoteState?.position ?? _player.position,
       bufferedPosition: remoteState != null ? Duration.zero : _player.bufferedPosition,
-      speed: remoteState != null ? 1.0 : _player.speed,
+      speed: castLoading ? 0.0 : (remoteState != null ? 1.0 : _player.speed),
       queueIndex: _player.shuffleModeEnabled && shuffleIndices.isNotEmpty && event.currentIndex != null
           ? shuffleIndices.indexOf(event.currentIndex!)
           : event.currentIndex,
