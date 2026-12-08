@@ -75,6 +75,7 @@ class GoogleCast {
   FinampUserHelper get _finampUserHelper => GetIt.instance<FinampUserHelper>();
 
   String? _appId;
+  String? _appTransportId;
   String? _senderDeviceId;
   CastDevice? _device;
   CastSession? _session;
@@ -95,7 +96,7 @@ class GoogleCast {
   /// Emits when the active Cast session ends unexpectedly or via [disconnect].
   Stream<void> get onDisconnected => _disconnectController.stream;
 
-  bool get ready => _session?.state == CastSessionState.connected;
+  bool get ready => _session != null && _appTransportId != null;
 
   CastDevice? get activeDevice => _device;
 
@@ -270,8 +271,12 @@ class GoogleCast {
         final apps = payload["status"]?["applications"] as List<dynamic>? ?? [];
         for (final app in apps) {
           if (app is Map && app["appId"] == targetAppId) {
-            _log("Rejoined existing app $targetAppId");
-            return CastConnectOutcome.rejoined;
+            final transportId = app["transportId"] as String?;
+            if (transportId != null && transportId.isNotEmpty) {
+              _connectAppTransport(transportId);
+              _log("Rejoined existing app $targetAppId (transport=$transportId)");
+              return CastConnectOutcome.rejoined;
+            }
           }
         }
         // Receiver responded and our app is not running — launch it.
@@ -361,6 +366,18 @@ class GoogleCast {
     _log("Connected");
   }
 
+  void _connectAppTransport(String transportId) {
+    final session = _session;
+    if (session == null) return;
+    _appTransportId = transportId;
+    // Connect directly to the launched/rejoined app's transportId rather than
+    // relying on cast_plus's internal _transportId, which latches permanently
+    // onto the first RECEIVER_STATUS (e.g. Nest Hub's Backdrop idle screen).
+    session.socket.sendMessage(CastSession.kNamespaceConnection, session.sessionId, transportId, {
+      "type": "CONNECT",
+    });
+  }
+
   Future<void> _launch(String targetAppId) async {
     _log("Launching app $targetAppId");
     // https://docs.rs/crate/gcast/0.1.5/source/PROTOCOL.md#314
@@ -378,8 +395,12 @@ class GoogleCast {
           final apps = payload["status"]?["applications"] as List<dynamic>? ?? [];
           for (final app in apps) {
             if (app is Map && app["appId"] == targetAppId) {
-              _log("Launched app $targetAppId");
-              return;
+              final transportId = app["transportId"] as String?;
+              if (transportId != null && transportId.isNotEmpty) {
+                _connectAppTransport(transportId);
+                _log("Launched app $targetAppId (transport=$transportId)");
+                return;
+              }
             }
           }
       }
@@ -408,6 +429,7 @@ class GoogleCast {
     _stateSubscription = null;
     _receiverStatusStream = null;
     _messageStream = null;
+    _appTransportId = null;
     _session = null;
     _device = null;
     _lastVolume = null;
@@ -524,8 +546,14 @@ class GoogleCast {
   }
 
   void _sendMessage(String namespace, GoogleCastPayload payload) {
-    _logger.finest("--> [$namespace]: $payload");
-    _session!.sendMessage(namespace, payload);
+    final session = _session;
+    final transportId = _appTransportId;
+    if (session == null || transportId == null) {
+      _logger.warning("Failed to send [$namespace]: no active app transport");
+      throw StateError("NOT_READY");
+    }
+    _logger.finest("--> [$namespace -> $transportId]: $payload");
+    session.socket.sendMessage(namespace, session.sessionId, transportId, payload);
   }
 
   // ---- Cast receiver volume controls ----
