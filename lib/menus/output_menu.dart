@@ -278,6 +278,7 @@ class _OutputTargetListState extends State<OutputTargetList> {
   /// online (or go away) and what they're playing show up without reopening
   /// the menu.
   StreamSubscription<List<SessionInfo>>? _liveSessionsSubscription;
+  StreamSubscription<List<CastDevice>>? _castDevicesSubscription;
 
   /// Set once a live session list arrived; a slower initial fetch must not
   /// overwrite it with older data.
@@ -289,8 +290,12 @@ class _OutputTargetListState extends State<OutputTargetList> {
   @override
   void initState() {
     super.initState();
+    if (_canDiscoverCast) {
+      _castDevices = _googleCast.cachedDevices;
+    }
     _loadTargets();
     _startLiveSessions();
+    _startCastDiscovery();
     // Reload when the connected session changes (e.g. auto-disconnect while
     // the menu is open): the list content depends on remote state (native
     // routes are hidden while remote).
@@ -306,6 +311,7 @@ class _OutputTargetListState extends State<OutputTargetList> {
   @override
   void dispose() {
     _remoteStateSubscription?.cancel();
+    _castDevicesSubscription?.cancel();
     if (_liveSessionsSubscription != null) {
       _liveSessionsSubscription!.cancel();
       GetIt.instance<PlayOnService>().stopSessionUpdates();
@@ -339,13 +345,26 @@ class _OutputTargetListState extends State<OutputTargetList> {
 
   bool get _canDiscoverCast => !FinampSettingsHelper.finampSettings.isOffline;
 
+  void _startCastDiscovery() {
+    if (!_canDiscoverCast) return;
+    _castDevicesSubscription = _googleCast.watchDevices().listen((devices) {
+      if (mounted) {
+        setState(() => _castDevices = devices);
+      }
+    });
+  }
+
   /// Reloads the targets. Lists already shown stay on screen until the new
   /// ones arrive, so a reload (e.g. once a connection is confirmed) doesn't
   /// flash the menu back to a loading spinner.
   void _loadTargets() {
     final generation = ++_loadGeneration;
     if (!_canListSessions) _sessions = [];
-    if (!_canDiscoverCast) _castDevices = [];
+    if (!_canDiscoverCast) {
+      _castDevices = [];
+    } else {
+      _castDevices = _googleCast.cachedDevices;
+    }
     unawaited(
       audioHandler
           .getRoutes() // empty off-Android
@@ -363,27 +382,6 @@ class _OutputTargetListState extends State<OutputTargetList> {
           if (mounted && generation == _loadGeneration && !_haveLiveSessions) setState(() => _sessions = sessions);
         }),
       );
-    }
-    if (_canDiscoverCast) {
-      unawaited(
-        _loadCastDevices().then((devices) {
-          if (mounted && generation == _loadGeneration) setState(() => _castDevices = devices);
-        }),
-      );
-    }
-  }
-
-  Future<List<CastDevice>> _loadCastDevices() async {
-    try {
-      final discovered = await _googleCast.search();
-      final active = _googleCast.activeDevice;
-      if (active != null && !discovered.any((d) => d.id == active.id)) {
-        return [active, ...discovered];
-      }
-      return discovered;
-    } catch (_) {
-      final active = _googleCast.activeDevice;
-      return active != null ? [active] : [];
     }
   }
 

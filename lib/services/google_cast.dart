@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:bonsoir/bonsoir.dart';
 import 'package:cast_plus/cast.dart';
 import 'package:finamp/extensions/cast_extensions.dart';
 import 'package:finamp/models/google_cast_models.dart';
@@ -40,6 +41,11 @@ class GoogleCast {
 
   final _disconnectController = StreamController<void>.broadcast();
 
+  /// Recently discovered Cast devices keyed by [GoogleCastDevice.id], so the
+  /// output menu can show known speakers immediately on open while live mDNS
+  /// discovery refreshes in the background.
+  final Map<String, CastDevice> _cachedDevices = {};
+
   /// Emits when the active Cast session ends unexpectedly or via [disconnect].
   Stream<void> get onDisconnected => _disconnectController.stream;
 
@@ -49,8 +55,103 @@ class GoogleCast {
 
   GoogleCastReceiverVolume? get lastVolume => _lastVolume;
 
+  /// Returns cached Cast devices (always including [activeDevice] if connected)
+  /// without waiting on network discovery.
+  List<CastDevice> get cachedDevices {
+    final devices = Map<String, CastDevice>.from(_cachedDevices);
+    final active = _device;
+    if (active != null) {
+      devices[active.id] = active;
+    }
+    return devices.values.toList();
+  }
+
+  /// Streams Cast devices on the local network as mDNS resolves them (rather
+  /// than waiting for a fixed discovery timeout). Emits [cachedDevices]
+  /// immediately if any are already known, and updates live as devices appear
+  /// or disappear until the returned subscription is cancelled.
+  Stream<List<CastDevice>> watchDevices() {
+    late final StreamController<List<CastDevice>> controller;
+    BonsoirDiscovery? discovery;
+    StreamSubscription<BonsoirDiscoveryEvent>? sub;
+    var cancelled = false;
+
+    void emit() {
+      if (!cancelled && !controller.isClosed) {
+        controller.add(cachedDevices);
+      }
+    }
+
+    controller = StreamController<List<CastDevice>>(
+      onListen: () async {
+        // Emit immediately so the UI shows the active device and previously
+        // discovered speakers on frame 1 instead of waiting for mDNS.
+        if (cachedDevices.isNotEmpty) {
+          emit();
+        }
+        try {
+          discovery = BonsoirDiscovery(type: '_googlecast._tcp');
+          await discovery!.initialize();
+          if (cancelled) {
+            await discovery!.stop();
+            return;
+          }
+          sub = discovery!.eventStream?.listen((event) {
+            switch (event) {
+              case BonsoirDiscoveryServiceFoundEvent():
+                event.service.resolve(discovery!.serviceResolver);
+              case BonsoirDiscoveryServiceResolvedEvent():
+                final service = event.service;
+                final json = service.toJson();
+                final host = (json['service.ip'] ?? json['service.host']) as String?;
+                if (host == null || host.isEmpty) return;
+                final attrs = service.attributes;
+                var displayName = [attrs['md'], attrs['fn']].whereType<String>().join(' - ');
+                if (displayName.isEmpty) displayName = service.name;
+                final device = CastDevice(
+                  serviceName: service.name,
+                  name: displayName,
+                  port: service.port,
+                  host: host,
+                  extras: attrs,
+                );
+                _cachedDevices[device.id] = device;
+                emit();
+              case BonsoirDiscoveryServiceLostEvent():
+                final lostId = event.service.name;
+                if (_device?.id != lostId && _cachedDevices.remove(lostId) != null) {
+                  emit();
+                }
+              default:
+                break;
+            }
+          });
+          await discovery!.start();
+        } catch (e) {
+          _logger.warning("Google Cast mDNS discovery failed: $e");
+          emit();
+        }
+      },
+      onCancel: () async {
+        cancelled = true;
+        await sub?.cancel();
+        sub = null;
+        try {
+          await discovery?.stop();
+        } catch (_) {}
+        discovery = null;
+      },
+    );
+
+    return controller.stream;
+  }
+
   Future<List<CastDevice>> search({Duration timeout = const Duration(seconds: 5)}) async {
-    return CastDiscoveryService().search(timeout: timeout);
+    final results = await CastDiscoveryService().search(timeout: timeout);
+    for (final device in results) {
+      _cachedDevices[device.id] = device;
+    }
+    return cachedDevices;
   }
 
   Future<void> connect(CastDevice targetDevice) async {
@@ -113,6 +214,18 @@ class GoogleCast {
         _logger.warning("Received Cast error: ${payload["message"]}");
       } else if (payload["type"] == "playbackerror") {
         _logger.warning("Received Cast playback error: ${payload["message"]}");
+      } else if (payload["type"] == "LOAD_FAILED" || payload["type"] == "LOAD_CANCELLED") {
+        _logger.warning("Cast media load failed/cancelled: $payload");
+      } else if (payload["type"] == "MEDIA_STATUS") {
+        final statuses = payload["status"] as List<dynamic>?;
+        if (statuses != null && statuses.isNotEmpty && statuses.first is Map) {
+          final first = statuses.first as Map;
+          _logger.fine(
+            "Cast MEDIA_STATUS: playerState=${first["playerState"]}, "
+            "idleReason=${first["idleReason"]}, "
+            "extendedState=${(first["extendedStatus"] as Map?)?["playerState"]}",
+          );
+        }
       } else if (payload["type"] == "RECEIVER_STATUS") {
         final rawStatus = payload["status"];
         if (rawStatus is Map) {
@@ -278,7 +391,17 @@ class GoogleCast {
   }
 
   void sendControlMessage(String type, [GoogleCastPayload options = const {}]) {
-    _sendMessage(CastSession.kNamespaceReceiver, {"type": type, ...options});
+    final session = _session;
+    if (session == null) {
+      _logger.warning("Failed to send control message '$type': no active session");
+      return;
+    }
+    final payload = <String, dynamic>{"type": type, ...options};
+    _logger.finest("--> [${CastSession.kNamespaceReceiver} -> receiver-0]: $payload");
+    // Receiver namespace commands (LAUNCH, SET_VOLUME, GET_STATUS, STOP) MUST
+    // target 'receiver-0', not the launched app's transportId (which
+    // CastSession.sendMessage() defaults to after launch).
+    session.socket.sendMessage(CastSession.kNamespaceReceiver, session.sessionId, "receiver-0", payload);
   }
 
   void _sendMessage(String namespace, GoogleCastPayload payload) {
