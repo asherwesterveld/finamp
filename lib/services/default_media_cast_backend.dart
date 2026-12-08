@@ -412,6 +412,32 @@ class DefaultMediaCastBackend implements RemotePlaybackBackend {
   }
 
   @override
+  Future<bool> replaceUpcomingQueue(List<BaseItemDto> upcomingItems) async {
+    final sessionId = _mediaSessionId;
+    final currentCastId = _currentCastQueueItemId;
+    if (sessionId == null || currentCastId == null) return false;
+    final currentIdx = _castQueueItemIds.indexOf(currentCastId);
+    if (currentIdx == -1) return false;
+
+    final staleUpcomingIds = _castQueueItemIds.sublist(currentIdx + 1);
+    if (staleUpcomingIds.isNotEmpty) {
+      _googleCast.sendMediaMessage("QUEUE_REMOVE", {
+        "mediaSessionId": sessionId,
+        "itemIds": staleUpcomingIds,
+      });
+    }
+
+    if (upcomingItems.isNotEmpty) {
+      final newItems = upcomingItems.take(_maxQueueLoadItems - 1).map(_buildQueueItem).toList();
+      _googleCast.sendMediaMessage("QUEUE_INSERT", {
+        "mediaSessionId": sessionId,
+        "items": newItems,
+      });
+    }
+    return true;
+  }
+
+  @override
   Future<void> sendItems(List<BaseItemDto> items, {required bool asNext}) async {
     final sessionId = _mediaSessionId;
     if (sessionId == null || items.isEmpty) return;
