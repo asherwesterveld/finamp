@@ -177,13 +177,29 @@ class DefaultMediaCastBackend implements RemotePlaybackBackend {
     }
 
     if (playerState == "PLAYING" || playerState == "PAUSED") {
+      final prevItemId = _nowPlayingItem?.id.raw;
       if (jellyfinItemId != null) {
         _nowPlayingItem = _resolveLocalItem(jellyfinItemId) ?? _nowPlayingItem;
       }
+      final trackChanged = jellyfinItemId != null && prevItemId != null && _normalizeId(jellyfinItemId) != _normalizeId(prevItemId);
       final currentTime = status["currentTime"];
       if (currentTime is num) {
-        _positionTicks = (currentTime * ticksPerSecond).round();
-        _positionUpdatedAt = DateTime.now();
+        final reportedTicks = (currentTime * ticksPerSecond).round();
+        final currentEffective = _effectivePositionTicks();
+        // Cast receivers often emit 2-3 `PLAYING` status messages with
+        // `currentTime: 0` during the first ~1.5s while the audio pipeline
+        // primes; ignore small backwards regressions on the same playing track
+        // so the progress bar doesn't flicker between 0:00 and 0:01.
+        final isStartJitter = !trackChanged &&
+            !_isPaused &&
+            playerState == "PLAYING" &&
+            currentEffective != null &&
+            reportedTicks < currentEffective &&
+            (currentEffective - reportedTicks) < 25000000; // 2.5s
+        if (!isStartJitter) {
+          _positionTicks = reportedTicks;
+          _positionUpdatedAt = DateTime.now();
+        }
       }
       _isPaused = playerState == "PAUSED";
       if (_awaitingPlayConfirmation && playerState == "PLAYING") {
@@ -517,6 +533,8 @@ class DefaultMediaCastBackend implements RemotePlaybackBackend {
   Future<void> next() async {
     final sessionId = _mediaSessionId;
     if (sessionId == null) return;
+    _positionTicks = 0;
+    _positionUpdatedAt = null;
     _googleCast.sendMediaMessage("QUEUE_UPDATE", {"mediaSessionId": sessionId, "jump": 1});
   }
 
@@ -524,6 +542,8 @@ class DefaultMediaCastBackend implements RemotePlaybackBackend {
   Future<void> previous() async {
     final sessionId = _mediaSessionId;
     if (sessionId == null) return;
+    _positionTicks = 0;
+    _positionUpdatedAt = null;
     _googleCast.sendMediaMessage("QUEUE_UPDATE", {"mediaSessionId": sessionId, "jump": -1});
   }
 
@@ -538,6 +558,8 @@ class DefaultMediaCastBackend implements RemotePlaybackBackend {
   Future<void> seek(Duration position) async {
     final sessionId = _mediaSessionId;
     if (sessionId == null) return;
+    _positionTicks = position.inMilliseconds * 10000;
+    _positionUpdatedAt = DateTime.now();
     _googleCast.sendMediaMessage("SEEK", {
       "mediaSessionId": sessionId,
       "currentTime": position.inMilliseconds / 1000.0,
