@@ -109,6 +109,7 @@ class GoogleCastRemoteBackend implements RemotePlaybackBackend {
 
   BaseItemDto? _nowPlayingItem;
   int? _positionTicks;
+  DateTime? _positionUpdatedAt;
   bool _isPaused = true;
   bool _isMuted = false;
   int? _volumeLevel;
@@ -205,6 +206,7 @@ class GoogleCastRemoteBackend implements RemotePlaybackBackend {
       }
       if (progress.positionTicks != null) {
         _positionTicks = progress.positionTicks;
+        _positionUpdatedAt = DateTime.now();
       }
       _isPaused = progress.isPaused;
       _isMuted = progress.isMuted;
@@ -243,6 +245,7 @@ class GoogleCastRemoteBackend implements RemotePlaybackBackend {
       final currentTime = status["currentTime"];
       if (currentTime is num) {
         _positionTicks = (currentTime * 10000000).round();
+        _positionUpdatedAt = DateTime.now();
       }
       _isPaused = playerState == "PAUSED";
       if (_awaitingPlayConfirmation && playerState == "PLAYING") {
@@ -277,6 +280,17 @@ class GoogleCastRemoteBackend implements RemotePlaybackBackend {
 
   SessionInfo buildInitialSessionInfo() => _buildSessionInfo();
 
+  int? _effectivePositionTicks() {
+    final base = _positionTicks;
+    if (base == null) return null;
+    if (_isPaused || _positionUpdatedAt == null) return base;
+    final elapsedTicks = DateTime.now().difference(_positionUpdatedAt!).inMicroseconds * 10;
+    final estimated = base + elapsedTicks;
+    final maxTicks = _nowPlayingItem?.runTimeTicks;
+    if (maxTicks != null && estimated > maxTicks) return maxTicks;
+    return estimated;
+  }
+
   SessionInfo _buildSessionInfo() {
     final user = _finampUserHelper.currentUser;
     final nowIso = DateTime.now().toUtc().toIso8601String();
@@ -297,7 +311,7 @@ class GoogleCastRemoteBackend implements RemotePlaybackBackend {
       supportedCommands: supportedCommands,
       nowPlayingItem: _nowPlayingItem,
       playState: PlayerStateInfo(
-        positionTicks: _positionTicks,
+        positionTicks: _effectivePositionTicks(),
         canSeek: true,
         isPaused: _isPaused,
         isMuted: _isMuted,

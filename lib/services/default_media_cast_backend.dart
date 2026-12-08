@@ -58,6 +58,7 @@ class DefaultMediaCastBackend implements RemotePlaybackBackend {
   List<int> _castQueueItemIds = const [];
   BaseItemDto? _nowPlayingItem;
   int? _positionTicks;
+  DateTime? _positionUpdatedAt;
   bool _isPaused = true;
   bool _isMuted = false;
   int? _volumeLevel;
@@ -182,6 +183,7 @@ class DefaultMediaCastBackend implements RemotePlaybackBackend {
       final currentTime = status["currentTime"];
       if (currentTime is num) {
         _positionTicks = (currentTime * ticksPerSecond).round();
+        _positionUpdatedAt = DateTime.now();
       }
       _isPaused = playerState == "PAUSED";
       if (_awaitingPlayConfirmation && playerState == "PLAYING") {
@@ -223,6 +225,17 @@ class DefaultMediaCastBackend implements RemotePlaybackBackend {
     _stateController.add(buildInitialSessionInfo());
   }
 
+  int? _effectivePositionTicks() {
+    final base = _positionTicks;
+    if (base == null) return null;
+    if (_isPaused || _positionUpdatedAt == null) return base;
+    final elapsedTicks = DateTime.now().difference(_positionUpdatedAt!).inMicroseconds * 10;
+    final estimated = base + elapsedTicks;
+    final maxTicks = _nowPlayingItem?.runTimeTicks;
+    if (maxTicks != null && estimated > maxTicks) return maxTicks;
+    return estimated;
+  }
+
   SessionInfo buildInitialSessionInfo() {
     final user = _finampUserHelper.currentUser;
     final nowIso = DateTime.now().toUtc().toIso8601String();
@@ -243,7 +256,7 @@ class DefaultMediaCastBackend implements RemotePlaybackBackend {
       supportedCommands: supportedCommands,
       nowPlayingItem: _nowPlayingItem,
       playState: PlayerStateInfo(
-        positionTicks: _positionTicks,
+        positionTicks: _effectivePositionTicks(),
         canSeek: true,
         isPaused: _isPaused,
         isMuted: _isMuted,
