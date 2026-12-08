@@ -357,8 +357,9 @@ class RemoteSessionService {
     _preConnectQueue = _queueService.captureQueueSnapshot();
 
     final googleCast = GetIt.instance<GoogleCast>();
+    late final CastConnectOutcome outcome;
     try {
-      await googleCast.connect(device);
+      outcome = await googleCast.connect(device);
     } catch (e) {
       _log.severe("Connecting to Google Cast device ${device.friendlyName} failed", e);
       _teardown();
@@ -381,11 +382,14 @@ class RemoteSessionService {
     _backendDisconnectSubscription = backend.onDisconnected.listen((_) => _handleBackendDisconnected());
 
     try {
-      if (_queueService.getQueue().currentTrack != null) {
+      final rejoinedActive = outcome == CastConnectOutcome.rejoined && await backend.probeActivePlayback();
+      if (rejoinedActive) {
+        _log.info("Rejoined active Cast playback on ${device.friendlyName}; syncing Finamp to speaker");
+      } else if (_queueService.getQueue().currentTrack != null) {
         await pushQueueToRemote(startPosition: localPosition);
       }
     } catch (e) {
-      _log.severe("Failed to push initial queue to Google Cast device ${device.friendlyName}", e);
+      _log.severe("Failed to sync/push initial queue to Google Cast device ${device.friendlyName}", e);
       _teardown();
       unawaited(_audioHandler.refreshPlaybackStateAndMediaNotification());
       rethrow;
@@ -442,16 +446,37 @@ class RemoteSessionService {
         : remotePlaybackState?.position;
     final preConnectQueue = _preConnectQueue;
     final viaMigrate = _connectedViaMigrate;
+    final backend = _activeBackend;
 
-    if (pauseRemote) {
-      try {
-        await pause();
-      } catch (e) {
-        _log.warning("Failed to pause remote before disconnecting: $e");
+    if (backend != null) {
+      // Fast non-blocking disconnect for Cast backends: tear down local remote
+      // state immediately so local playback resumes without waiting on network
+      // pause/socket close, while still pausing and closing Cast in the
+      // background.
+      _activeBackend = null;
+      _teardown();
+      unawaited(
+        Future(() async {
+          if (pauseRemote) {
+            try {
+              await backend.pause();
+            } catch (e) {
+              _log.warning("Failed to pause remote backend before disconnecting: $e");
+            }
+          }
+          await backend.disconnect();
+        }),
+      );
+    } else {
+      if (pauseRemote) {
+        try {
+          await pause();
+        } catch (e) {
+          _log.warning("Failed to pause remote before disconnecting: $e");
+        }
       }
+      _teardown();
     }
-
-    _teardown();
 
     // Commands below must run after _teardown so they hit the local player, not
     // the (now gone) remote. When the remote vanished instead of being migrated

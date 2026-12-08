@@ -14,10 +14,16 @@ import 'package:logging/logging.dart';
 
 // https://github.com/jellyfin/jellyfin/blob/0e73a56a457cd5b91673da2e42304066aadffbdb/Jellyfin.Server/Migrations/Routines/AddDefaultCastReceivers.cs#L29
 const defaultCastAppId = "F007D354";
+// Built-in Google Cast Default Media Receiver (pre-cached on Cast devices)
+const defaultMediaReceiverAppId = "CC1AD845";
 // https://github.com/jellyfin/jellyfin-chromecast/blob/f8e263eaf02b57e495330f5022b0e6b58918928b/src/components/maincontroller.ts#L526
 const messageNamespace = "urn:x-cast:com.connectsdk";
 // https://github.com/jellyfin/jellyfin-chromecast/blob/f8e263eaf02b57e495330f5022b0e6b58918928b/src/helpers.ts#L43
 const ticksPerSecond = 10000000;
+
+/// Whether [GoogleCast.connect] launched a fresh receiver app or rejoined an
+/// already-running session on the speaker.
+enum CastConnectOutcome { launched, rejoined }
 
 /// Manages pure-Dart Google Cast sessions communicating with the
 /// `jellyfin-chromecast` receiver app via `cast_plus`.
@@ -154,7 +160,15 @@ class GoogleCast {
     return cachedDevices;
   }
 
-  Future<void> connect(CastDevice targetDevice) async {
+  /// Connects to [targetDevice] and either rejoins [appIdOverride] (or the
+  /// Jellyfin Cast receiver app) if already running on the speaker, or launches
+  /// it fresh. Set [sendIdentify] to false for non-Jellyfin receivers like
+  /// [defaultMediaReceiverAppId].
+  Future<CastConnectOutcome> connect(
+    CastDevice targetDevice, {
+    String? appIdOverride,
+    bool sendIdentify = true,
+  }) async {
     Future<void> ensureServerInfo() async {
       _serverInfo ??= await _jellyfinApiHelper.loadServerPublicInfo();
     }
@@ -165,7 +179,8 @@ class GoogleCast {
       ).then((info) => info.id);
     }
 
-    Future<void> ensureAppId() async {
+    Future<String> resolveTargetAppId() async {
+      if (appIdOverride != null) return appIdOverride;
       if (_appId == null) {
         try {
           final userInfo = await _jellyfinApiHelper.getUser();
@@ -175,21 +190,59 @@ class GoogleCast {
           _appId = defaultCastAppId;
         }
       }
+      return _appId!;
     }
+
+    late CastConnectOutcome outcome;
 
     Future<void> setupReceiver(CastDevice device) async {
-      // _launch() requires _appId to be present and _acquireSession() to have completed.
-      await Future.wait([ensureAppId(), _acquireSession(device)]);
-      if (!ready) await _launch();
+      final results = await Future.wait([resolveTargetAppId(), _acquireSession(device)]);
+      final targetAppId = results[0] as String;
+      outcome = await _joinOrLaunch(targetAppId);
     }
 
-    // serverInfo and deviceId are not required until we send Jellyfin messages,
-    // so they can be fetched concurrently while acquiring and launching the receiver.
-    await Future.wait([ensureServerInfo(), ensureDeviceId(), setupReceiver(targetDevice)]);
+    // serverInfo and deviceId are only needed for Jellyfin receiver messages,
+    // so fetch them concurrently while acquiring/joining/launching the receiver.
+    await Future.wait([
+      if (sendIdentify) ensureServerInfo(),
+      if (sendIdentify) ensureDeviceId(),
+      setupReceiver(targetDevice),
+    ]);
 
-    // Notify the receiver of our sender credentials/device identity.
-    // See: https://github.com/jellyfin/jellyfin-web/blob/ed4417b7de88bce02992f0ab91cde230c05d9fed/src/plugins/chromecastPlayer/plugin.js#L248
-    identify();
+    if (sendIdentify) {
+      // Notify the Jellyfin receiver of our sender credentials/device identity.
+      identify();
+    }
+
+    return outcome;
+  }
+
+  /// Checks whether [targetAppId] is already running on the speaker via
+  /// `GET_STATUS` on `receiver-0`. If so, rejoins its existing transport
+  /// without interrupting playback; otherwise launches it.
+  Future<CastConnectOutcome> _joinOrLaunch(String targetAppId) async {
+    _log("Checking receiver status for existing app $targetAppId");
+    sendControlMessage("GET_STATUS");
+
+    try {
+      await for (final GoogleCastPayload payload in _session!.messageStream.timeout(const Duration(seconds: 3))) {
+        if (payload["type"] != "RECEIVER_STATUS") continue;
+        final apps = payload["status"]?["applications"] as List<dynamic>? ?? [];
+        for (final app in apps) {
+          if (app is Map && app["appId"] == targetAppId) {
+            _log("Rejoined existing app $targetAppId");
+            return CastConnectOutcome.rejoined;
+          }
+        }
+        // Receiver responded and our app is not running — launch it.
+        break;
+      }
+    } on TimeoutException {
+      _log("GET_STATUS timed out; proceeding to launch $targetAppId");
+    }
+
+    await _launch(targetAppId);
+    return CastConnectOutcome.launched;
   }
 
   Future<void> _acquireSession(CastDevice targetDevice) async {
@@ -268,10 +321,10 @@ class GoogleCast {
     _log("Connected");
   }
 
-  Future<void> _launch() async {
-    _log("Launching app $_appId");
+  Future<void> _launch(String targetAppId) async {
+    _log("Launching app $targetAppId");
     // https://docs.rs/crate/gcast/0.1.5/source/PROTOCOL.md#314
-    sendControlMessage("LAUNCH", {"appId": _appId});
+    sendControlMessage("LAUNCH", {"appId": targetAppId});
 
     await for (final GoogleCastPayload payload in _session!.messageStream.timeout(const Duration(seconds: 15))) {
       switch (payload["type"]) {
@@ -279,13 +332,13 @@ class GoogleCast {
         case "LAUNCH_ERROR":
           final reason = payload["reason"]?.toString() ?? "UNKNOWN";
           _logger.warning("Failed to launch application: $reason");
-          throw StateError("Failed to launch Jellyfin Cast receiver: $reason");
+          throw StateError("Failed to launch Cast receiver: $reason");
         // https://docs.rs/crate/gcast/0.1.5/source/PROTOCOL.md#323
         case "RECEIVER_STATUS":
           final apps = payload["status"]?["applications"] as List<dynamic>? ?? [];
           for (final app in apps) {
-            if (app is Map && app["appId"] == _appId) {
-              _log("Launched app $_appId");
+            if (app is Map && app["appId"] == targetAppId) {
+              _log("Launched app $targetAppId");
               return;
             }
           }
@@ -411,6 +464,23 @@ class GoogleCast {
     // target 'receiver-0', not the launched app's transportId (which
     // CastSession.sendMessage() defaults to after launch).
     session.socket.sendMessage(CastSession.kNamespaceReceiver, session.sessionId, "receiver-0", payload);
+  }
+
+  /// Sends a standard Cast Media namespace command (`urn:x-cast:com.google.cast.media`)
+  /// to the launched receiver app's transport.
+  void sendMediaMessage(String type, [GoogleCastPayload options = const {}]) {
+    if (!ready) {
+      _logger.warning("Failed to send media message '$type': not ready");
+      throw StateError("NOT_READY");
+    }
+    _sendMessage(CastSession.kNamespaceMedia, {"type": type, ...options});
+  }
+
+  /// Requests the receiver's current `MEDIA_STATUS` (track, `currentTime`,
+  /// `playerState`, `mediaSessionId`).
+  void getMediaStatus() {
+    if (!ready) return;
+    _sendMessage(CastSession.kNamespaceMedia, {"type": "GET_STATUS"});
   }
 
   void _sendMessage(String namespace, GoogleCastPayload payload) {

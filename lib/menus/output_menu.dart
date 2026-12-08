@@ -166,7 +166,7 @@ Future<void> showOutputMenu({required BuildContext context, bool usePlayerTheme 
           ),
       ];
       // TODO better estimate, how to deal with lag getting playlists?
-      var stackHeight = MediaQuery.heightOf(context) * (Platform.isAndroid ? 0.75 : 0.55);
+      var stackHeight = MediaQuery.heightOf(context) * (Platform.isAndroid ? 0.55 : 0.45);
       return (stackHeight, menu);
     },
   );
@@ -618,7 +618,9 @@ class _OutputTargetListState extends State<OutputTargetList> {
     });
     try {
       await _remoteSessionService.disconnect();
-      GlobalSnackbar.message((context) => AppLocalizations.of(context)!.playOnDisconnected);
+      if (mounted) {
+        Navigator.of(context).pop();
+      }
     } finally {
       if (mounted) {
         setState(() {
@@ -802,7 +804,9 @@ class _OutputTargetListState extends State<OutputTargetList> {
     });
     try {
       await _remoteSessionService.connectGoogleCast(device);
-      GlobalSnackbar.message((context) => AppLocalizations.of(context)!.playOnPlayingOnDevice(device.friendlyName));
+      if (mounted) {
+        Navigator.of(context).pop();
+      }
     } catch (e) {
       GlobalSnackbar.message((context) => AppLocalizations.of(context)!.playOnConnectFailed(e.toString()));
     } finally {

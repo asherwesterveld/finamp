@@ -38,6 +38,11 @@ abstract class RemotePlaybackBackend {
   /// Emits when the underlying transport disconnects unexpectedly.
   Stream<void> get onDisconnected;
 
+  /// Probes whether an already-running session on the remote target is
+  /// actively playing or paused media (used on Cast session rejoin so Finamp
+  /// picks up the speaker's state instead of overwriting it).
+  Future<bool> probeActivePlayback({Duration timeout = const Duration(milliseconds: 1500)});
+
   Future<void> playQueue(List<FinampQueueItem> items, {Duration? startPosition});
 
   Future<void> sendItems(List<BaseItemDto> items, {required bool asNext});
@@ -313,6 +318,30 @@ class GoogleCastRemoteBackend implements RemotePlaybackBackend {
   List<GoogleCastMediaItem> _toCastItems(List<BaseItemDto> items) {
     final serverId = _finampUserHelper.currentUser?.serverId ?? "";
     return items.map((item) => GoogleCastMediaItem.fromBaseItemDto(item, serverId: serverId)).toList();
+  }
+
+  @override
+  Future<bool> probeActivePlayback({Duration timeout = const Duration(milliseconds: 1500)}) async {
+    final completer = Completer<bool>();
+    late final StreamSubscription<GoogleCastPayload> sub;
+    sub = _googleCast.subscribeMediaStatus().listen((payload) {
+      final statuses = payload["status"];
+      if (statuses is List && statuses.isNotEmpty && statuses.first is Map) {
+        final first = statuses.first as Map;
+        final state = first["playerState"] as String?;
+        if (state == "PLAYING" || state == "PAUSED" || state == "BUFFERING") {
+          if (!completer.isCompleted) completer.complete(true);
+          return;
+        }
+      }
+      if (!completer.isCompleted) completer.complete(false);
+    });
+    _googleCast.getMediaStatus();
+    try {
+      return await completer.future.timeout(timeout, onTimeout: () => false);
+    } finally {
+      await sub.cancel();
+    }
   }
 
   @override
