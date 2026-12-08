@@ -1,5 +1,6 @@
 package com.unicornsonlsd.finamp
 
+import android.media.AudioManager
 import android.media.MediaRoute2Info
 import android.media.MediaRoute2ProviderService
 import android.media.MediaRouter2
@@ -7,8 +8,11 @@ import android.media.RouteDiscoveryPreference
 import android.media.RoutingSessionInfo
 import android.os.Build
 import android.os.Bundle
+import android.support.v4.media.session.MediaSessionCompat
 import android.util.Log
 import androidx.annotation.RequiresApi
+import androidx.media.VolumeProviderCompat
+import com.ryanheise.audioservice.AudioService
 import java.lang.ref.WeakReference
 
 /**
@@ -207,12 +211,39 @@ class FinampMediaRouter2Bridge(
     private val router2: MediaRouter2,
     private val mainExecutor: java.util.concurrent.Executor,
 ) {
+    companion object {
+        private const val TAG = "FinampMediaRouter2Bridge"
+        private const val VOLUME_STEP = 5
+    }
+
     private var pendingTargetRouteId: String? = null
     private var registered = false
+    private var currentVolume: Int = 50
+    private var activeVolumeProvider: VolumeProviderCompat? = null
 
     private val routeCallback = object : MediaRouter2.RouteCallback() {
         override fun onRoutesAdded(routes: MutableList<MediaRoute2Info>) = tryTransferPending(routes)
         override fun onRoutesChanged(routes: MutableList<MediaRoute2Info>) = tryTransferPending(routes)
+    }
+
+    private val transferCallback = object : MediaRouter2.TransferCallback() {
+        override fun onTransfer(
+            oldController: MediaRouter2.RoutingController,
+            newController: MediaRouter2.RoutingController,
+        ) {
+            if (newController === router2.systemController) {
+                Log.i(TAG, "Transferred MediaRouter2 back to system route")
+                detachRemoteVolumeProvider()
+            } else {
+                Log.i(TAG, "Transferred MediaRouter2 to remote session id=${newController.id}")
+                attachRemoteVolumeProvider(newController.id, currentVolume)
+            }
+        }
+
+        override fun onStop(controller: MediaRouter2.RoutingController) {
+            Log.i(TAG, "MediaRouter2 routing session stopped: id=${controller.id}")
+            detachRemoteVolumeProvider()
+        }
     }
 
     private fun ensureRegistered() {
@@ -223,6 +254,56 @@ class FinampMediaRouter2Bridge(
             /* activeScan = */ true,
         ).build()
         router2.registerRouteCallback(mainExecutor, routeCallback, pref)
+        router2.registerTransferCallback(mainExecutor, transferCallback)
+    }
+
+    private fun getAudioServiceMediaSession(): MediaSessionCompat? {
+        return try {
+            val instanceField = AudioService::class.java.getDeclaredField("instance")
+            instanceField.isAccessible = true
+            val service = instanceField.get(null) as? AudioService ?: return null
+            val sessionField = AudioService::class.java.getDeclaredField("mediaSession")
+            sessionField.isAccessible = true
+            sessionField.get(service) as? MediaSessionCompat
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not access AudioService.mediaSession", e)
+            null
+        }
+    }
+
+    private fun attachRemoteVolumeProvider(routingSessionId: String, volume: Int) {
+        val mediaSession = getAudioServiceMediaSession() ?: return
+        val clamped = volume.coerceIn(0, 100)
+        val provider = object : VolumeProviderCompat(
+            VOLUME_CONTROL_ABSOLUTE,
+            100,
+            clamped,
+            routingSessionId,
+        ) {
+            override fun onSetVolumeTo(volumeIndex: Int) {
+                val target = volumeIndex.coerceIn(0, 100)
+                currentVolume = target
+                setCurrentVolume(target)
+                FinampMediaRoute2ProviderService.listener?.onSystemRemoteVolumeChanged(target)
+            }
+
+            override fun onAdjustVolume(direction: Int) {
+                if (direction == 0) return
+                val target = (currentVolume + direction * VOLUME_STEP).coerceIn(0, 100)
+                currentVolume = target
+                setCurrentVolume(target)
+                FinampMediaRoute2ProviderService.listener?.onSystemRemoteVolumeChanged(target)
+            }
+        }
+        activeVolumeProvider = provider
+        mediaSession.setPlaybackToRemote(provider)
+        Log.i(TAG, "Bound AudioService MediaSession to routingSessionId=$routingSessionId (vol=$clamped)")
+    }
+
+    private fun detachRemoteVolumeProvider() {
+        activeVolumeProvider = null
+        val mediaSession = getAudioServiceMediaSession() ?: return
+        mediaSession.setPlaybackToLocal(AudioManager.STREAM_MUSIC)
     }
 
     private fun tryTransferPending(routes: List<MediaRoute2Info>) {
@@ -236,13 +317,31 @@ class FinampMediaRouter2Bridge(
 
     fun activateRemoteRoute(id: String, name: String, volume: Int) {
         ensureRegistered()
-        FinampMediaRoute2ProviderService.setRemoteRoute(id, name, volume)
+        val clamped = volume.coerceIn(0, 100)
+        currentVolume = clamped
+        activeVolumeProvider?.setCurrentVolume(clamped)
+        FinampMediaRoute2ProviderService.setRemoteRoute(id, name, clamped)
+        val alreadyOnTarget = router2.controllers.any { controller ->
+            controller !== router2.systemController &&
+                controller.selectedRoutes.any { it.id == id || it.id.endsWith(":$id") }
+        }
+        if (alreadyOnTarget) {
+            val controller = router2.controllers.firstOrNull { c ->
+                c !== router2.systemController &&
+                    c.selectedRoutes.any { it.id == id || it.id.endsWith(":$id") }
+            }
+            if (controller != null && activeVolumeProvider == null) {
+                attachRemoteVolumeProvider(controller.id, clamped)
+            }
+            return
+        }
         pendingTargetRouteId = id
         tryTransferPending(router2.routes)
     }
 
     fun clearRemoteRoute() {
         pendingTargetRouteId = null
+        detachRemoteVolumeProvider()
         FinampMediaRoute2ProviderService.clearRemoteRoute()
         val systemRoute = router2.systemController.selectedRoutes.firstOrNull()
         if (systemRoute != null) {
@@ -254,6 +353,7 @@ class FinampMediaRouter2Bridge(
         if (registered) {
             registered = false
             router2.unregisterRouteCallback(routeCallback)
+            router2.unregisterTransferCallback(transferCallback)
         }
     }
 }

@@ -695,14 +695,12 @@ class MusicPlayerBackgroundTask extends BaseAudioHandler with SeekHandler, Queue
   /// device's. Switches back to local volume handling otherwise.
   void _updateAndroidPlaybackInfo() {
     if (!Platform.isAndroid) return;
-    final remoteVolume = _remoteSession?.remoteVolume;
-    final AndroidPlaybackInfo info = remoteVolume == null
-        ? LocalAndroidPlaybackInfo()
-        : RemoteAndroidPlaybackInfo(
-            volumeControlType: AndroidVolumeControlType.absolute,
-            maxVolume: _remoteVolumeSteps,
-            volume: (remoteVolume * _remoteVolumeSteps).round(),
-          );
+    // On Android 11+, FinampMediaRouter2Bridge attaches a 4-arg
+    // VolumeProviderCompat (with volumeControlId = RoutingSessionInfo.id) so
+    // SystemUI's Media Card shows the remote speaker name; don't overwrite it
+    // with audio_service's 3-arg VolumeProviderCompat while remote.
+    if (_remoteSession != null) return;
+    final AndroidPlaybackInfo info = LocalAndroidPlaybackInfo();
     if (androidPlaybackInfo.valueOrNull == info) return;
     androidPlaybackInfo.add(info);
   }
