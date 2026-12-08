@@ -99,6 +99,7 @@ class RemoteSessionService {
   // progress events, so we remember the last non-null position and fall back to
   // it. Reset on connect/disconnect and whenever the remote track changes.
   int? _lastKnownPositionTicks;
+  DateTime? _lastPositionTimestamp;
   String? _lastKnownItemId;
 
   // Server-pushed Sessions messages are event-driven (SessionEnded, playback
@@ -238,10 +239,19 @@ class RemoteSessionService {
     // while paused). The cache is updated in _applySessionUpdate before the
     // stream emits.
     final positionTicks = session.playState?.positionTicks ?? _lastKnownPositionTicks ?? 0;
+    final playing = !(session.playState?.isPaused ?? true);
+    final duration = session.nowPlayingItem?.runTimeTicksDuration();
+    var position = Duration(microseconds: positionTicks ~/ 10);
+    if (playing && _lastPositionTimestamp != null) {
+      position += DateTime.now().difference(_lastPositionTimestamp!);
+      if (duration != null && position > duration) {
+        position = duration;
+      }
+    }
     return RemotePlaybackState(
-      position: Duration(microseconds: positionTicks ~/ 10),
-      duration: session.nowPlayingItem?.runTimeTicksDuration(),
-      playing: !(session.playState?.isPaused ?? true),
+      position: position,
+      duration: duration,
+      playing: playing,
     );
   }
 
@@ -299,6 +309,7 @@ class RemoteSessionService {
     _activeSessionId = sessionId;
     _activeSupportedCommands = session.supportedCommands;
     _lastKnownPositionTicks = null;
+    _lastPositionTimestamp = null;
     _lastKnownItemId = null;
     _settleDeadline = null;
     _suppressAdoptUntil = DateTime.fromMillisecondsSinceEpoch(0);
@@ -380,6 +391,7 @@ class RemoteSessionService {
     _activeSessionId = backend.id;
     _activeSupportedCommands = backend.supportedCommands;
     _lastKnownPositionTicks = null;
+    _lastPositionTimestamp = null;
     _lastKnownItemId = null;
     _settleDeadline = null;
     _suppressAdoptUntil = DateTime.fromMillisecondsSinceEpoch(0);
@@ -582,6 +594,7 @@ class RemoteSessionService {
     _settleRefreshTimer = null;
     _activeSessionId = null;
     _lastKnownPositionTicks = null;
+    _lastPositionTimestamp = null;
     _lastKnownItemId = null;
     _settleDeadline = null;
     _adoptScheduled = false;
@@ -745,10 +758,12 @@ class RemoteSessionService {
     if (itemId != _lastKnownItemId) {
       _lastKnownItemId = itemId;
       _lastKnownPositionTicks = null;
+      _lastPositionTimestamp = null;
     }
     final reportedTicks = session.playState?.positionTicks;
     if (reportedTicks != null) {
       _lastKnownPositionTicks = reportedTicks;
+      _lastPositionTimestamp = DateTime.now();
     }
 
     _log.finer(
@@ -1480,6 +1495,7 @@ class RemoteSessionService {
     // Optimistically move the mirrored position so the progress bar doesn't
     // jump back until the next remote update confirms the seek.
     _lastKnownPositionTicks = position.inMilliseconds * _ticksPerMillisecond;
+    _lastPositionTimestamp = DateTime.now();
     final session = _sessionStream.valueOrNull;
     if (session?.playState != null) {
       session!.playState!.positionTicks = _lastKnownPositionTicks;
