@@ -422,6 +422,13 @@ class GoogleCast {
     return _messageStream!.where((payload) => payload["type"] == "MEDIA_STATUS");
   }
 
+  /// Streams raw Cast payloads matching top-level `payload["type"] == type`
+  /// (e.g. `QUEUE_ITEM_IDS` on `urn:x-cast:com.google.cast.media`).
+  Stream<GoogleCastPayload> subscribeRawType(String type) {
+    if (_messageStream == null) throw StateError("NOT_READY");
+    return _messageStream!.where((payload) => payload["type"] == type);
+  }
+
   // ref: https://github.com/jellyfin/jellyfin-chromecast/blob/f8e263eaf02b57e495330f5022b0e6b58918928b/src/components/jellyfinActions.ts#L95
   Stream<GoogleCastPlaybackProgress> subscribePlayback() {
     if (_messageStream == null) throw StateError("NOT_READY");

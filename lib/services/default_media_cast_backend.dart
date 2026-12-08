@@ -411,15 +411,34 @@ class DefaultMediaCastBackend implements RemotePlaybackBackend {
     });
   }
 
+  Future<List<int>> _fetchAllCastQueueItemIds(int sessionId) async {
+    final completer = Completer<List<int>>();
+    late final StreamSubscription<GoogleCastPayload> sub;
+    sub = _googleCast.subscribeRawType("QUEUE_ITEM_IDS").listen((payload) {
+      final raw = payload["itemIds"];
+      if (raw is List) {
+        final ids = raw.whereType<num>().map((e) => e.toInt()).toList();
+        if (!completer.isCompleted) completer.complete(ids);
+      }
+    });
+    _googleCast.sendMediaMessage("QUEUE_GET_ITEM_IDS", {"mediaSessionId": sessionId});
+    try {
+      return await completer.future.timeout(const Duration(seconds: 2), onTimeout: () => _castQueueItemIds);
+    } finally {
+      await sub.cancel();
+    }
+  }
+
   @override
   Future<bool> replaceUpcomingQueue(List<BaseItemDto> upcomingItems) async {
     final sessionId = _mediaSessionId;
     final currentCastId = _currentCastQueueItemId;
     if (sessionId == null || currentCastId == null) return false;
-    final currentIdx = _castQueueItemIds.indexOf(currentCastId);
+    final allIds = await _fetchAllCastQueueItemIds(sessionId);
+    final currentIdx = allIds.indexOf(currentCastId);
     if (currentIdx == -1) return false;
 
-    final staleUpcomingIds = _castQueueItemIds.sublist(currentIdx + 1);
+    final staleUpcomingIds = allIds.sublist(currentIdx + 1);
     if (staleUpcomingIds.isNotEmpty) {
       _googleCast.sendMediaMessage("QUEUE_REMOVE", {
         "mediaSessionId": sessionId,
