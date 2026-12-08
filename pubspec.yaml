@@ -225,6 +225,9 @@ dependency_overrides:
       url: https://github.com/finamp-app/audio_service.git
       ref: 77d8a1253cb34ab398e3e7bc364629f46089a897
       path: audio_service_platform_interface
+  # bonsoir_darwin 6.1.0 is missing `import Foundation` in BonsoirService.swift,
+  # breaking Xcode 26 / Swift Package Manager builds ("Cannot find 'JSONSerialization' in scope").
+  bonsoir_darwin: 6.0.1
 
 # For information on the generic Dart part of this file, see the
 # following page: https://dart.dev/tools/pub/pubspec
