@@ -838,7 +838,7 @@ class _OutputTargetListState extends State<OutputTargetList> {
     return ToggleableListTile(
       isLoading: _connectingToCastId == device.id || (isConnected && _stoppingRemote),
       title: device.friendlyName,
-      subtitle: device.model ?? "Google Cast",
+      subtitle: device.model ?? AppLocalizations.of(context)!.googleCastDeviceFallback,
       leading: Container(
         padding: const EdgeInsets.all(16.0),
         color: Theme.of(context).colorScheme.primary.withValues(alpha: 0.3),

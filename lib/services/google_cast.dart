@@ -42,9 +42,7 @@ class GoogleCast {
 
   static const _receiverModePrefKey = "finamp_google_cast_receiver_mode";
 
-  final ValueNotifier<GoogleCastReceiverMode> receiverMode = ValueNotifier(
-    GoogleCastReceiverMode.defaultMediaReceiver,
-  );
+  final ValueNotifier<GoogleCastReceiverMode> receiverMode = ValueNotifier(GoogleCastReceiverMode.defaultMediaReceiver);
 
   Future<void> _loadReceiverMode() async {
     try {
@@ -100,12 +98,10 @@ class GoogleCast {
 
   bool get ready => _session != null && _appTransportId != null;
 
-  CastDevice? get activeDevice => _device;
-
   GoogleCastReceiverVolume? get lastVolume => _lastVolume;
 
-  /// Returns cached Cast devices (always including [activeDevice] if connected)
-  /// without waiting on network discovery.
+  /// Returns cached Cast devices (always including the active device if
+  /// connected) without waiting on network discovery.
   List<CastDevice> get cachedDevices {
     final devices = Map<String, CastDevice>.from(_cachedDevices);
     final active = _device;
@@ -296,13 +292,7 @@ class GoogleCast {
         var displayName = [attrs['md'], attrs['fn']].whereType<String>().join(' - ');
         if (displayName.isEmpty) displayName = serviceName;
 
-        final device = CastDevice(
-          serviceName: serviceName,
-          name: displayName,
-          port: srv.port,
-          host: ip,
-          extras: attrs,
-        );
+        final device = CastDevice(serviceName: serviceName, name: displayName, port: srv.port, host: ip, extras: attrs);
         _cachedDevices[device.id] = device;
         emit();
       } catch (e) {
@@ -316,10 +306,7 @@ class GoogleCast {
     /// missed an earlier Wi-Fi multicast packet are reliably picked up.
     Future<void> runFreshRound() async {
       if (cancelled) return;
-      final interfaces = await NetworkInterface.list(
-        includeLoopback: false,
-        type: InternetAddressType.IPv4,
-      );
+      final interfaces = await NetworkInterface.list(includeLoopback: false, type: InternetAddressType.IPv4);
       final ipMulticastIfOption = Platform.isWindows ? 9 : 32;
       final roundClients = <MDnsClient>[];
 
@@ -332,36 +319,29 @@ class GoogleCast {
           final ifaceAddr = iface.addresses.first;
           try {
             final mdns = MDnsClient(
-              rawDatagramSocketFactory: (
-                dynamic host,
-                int port, {
-                bool? reuseAddress,
-                bool? reusePort,
-                int? ttl,
-              }) async {
-                final sock = await RawDatagramSocket.bind(
-                  host,
-                  port,
-                  reuseAddress: true,
-                  // Windows does not support SO_REUSEPORT.
-                  reusePort: !Platform.isWindows,
-                  ttl: ttl ?? 255,
-                );
-                try {
-                  sock.setRawOption(
-                    RawSocketOption(
-                      0, // IPPROTO_IP
-                      ipMulticastIfOption,
-                      Uint8List.fromList(ifaceAddr.rawAddress),
-                    ),
-                  );
-                } catch (e) {
-                  _logger.fine(
-                    "Could not set IP_MULTICAST_IF on ${iface.name}: $e",
-                  );
-                }
-                return sock;
-              },
+              rawDatagramSocketFactory:
+                  (dynamic host, int port, {bool? reuseAddress, bool? reusePort, int? ttl}) async {
+                    final sock = await RawDatagramSocket.bind(
+                      host,
+                      port,
+                      reuseAddress: true,
+                      // Windows does not support SO_REUSEPORT.
+                      reusePort: !Platform.isWindows,
+                      ttl: ttl ?? 255,
+                    );
+                    try {
+                      sock.setRawOption(
+                        RawSocketOption(
+                          0, // IPPROTO_IP
+                          ipMulticastIfOption,
+                          Uint8List.fromList(ifaceAddr.rawAddress),
+                        ),
+                      );
+                    } catch (e) {
+                      _logger.fine("Could not set IP_MULTICAST_IF on ${iface.name}: $e");
+                    }
+                    return sock;
+                  },
             );
             await mdns.start(interfacesFactory: (_) async => [iface]);
             if (cancelled) {
@@ -371,28 +351,28 @@ class GoogleCast {
             roundClients.add(mdns);
             activeClients.add(mdns);
           } catch (e) {
-            _logger.fine(
-              "Skipping mDNS on interface ${iface.name} (${ifaceAddr.address}): $e",
-            );
+            _logger.fine("Skipping mDNS on interface ${iface.name} (${ifaceAddr.address}): $e");
           }
         }
 
         if (cancelled || roundClients.isEmpty) return;
 
-        await Future.wait(roundClients.map((mdns) async {
-          final seen = <String>{};
-          final tasks = <Future<void>>[];
-          await for (final ptr in mdns.lookup<PtrResourceRecord>(
-            ResourceRecordQuery.serverPointer('_googlecast._tcp.local'),
-            timeout: const Duration(milliseconds: 2500),
-          )) {
-            if (cancelled) break;
-            if (seen.add(ptr.domainName)) {
-              tasks.add(resolvePtr(mdns, ptr.domainName));
+        await Future.wait(
+          roundClients.map((mdns) async {
+            final seen = <String>{};
+            final tasks = <Future<void>>[];
+            await for (final ptr in mdns.lookup<PtrResourceRecord>(
+              ResourceRecordQuery.serverPointer('_googlecast._tcp.local'),
+              timeout: const Duration(milliseconds: 2500),
+            )) {
+              if (cancelled) break;
+              if (seen.add(ptr.domainName)) {
+                tasks.add(resolvePtr(mdns, ptr.domainName));
+              }
             }
-          }
-          await Future.wait(tasks);
-        }));
+            await Future.wait(tasks);
+          }),
+        );
       } catch (e) {
         _logger.warning("Google Cast multicast_dns scan failed: $e");
       } finally {
@@ -418,9 +398,7 @@ class GoogleCast {
           if (cancelled) break;
           // Run 3 rapid initial bursts to catch speakers that missed a Wi-Fi
           // multicast packet, then refresh every 5s while the menu stays open.
-          final delay = round < 3
-              ? const Duration(milliseconds: 400)
-              : const Duration(seconds: 5);
+          final delay = round < 3 ? const Duration(milliseconds: 400) : const Duration(seconds: 5);
           await Future<void>.delayed(delay);
         }
       },
@@ -438,32 +416,11 @@ class GoogleCast {
     return controller.stream;
   }
 
-  Future<List<CastDevice>> search({Duration timeout = const Duration(seconds: 5)}) async {
-    if (!kIsWeb && (Platform.isLinux || Platform.isWindows)) {
-      final sub = watchDevices().listen((_) {});
-      try {
-        await Future<void>.delayed(timeout);
-      } finally {
-        await sub.cancel();
-      }
-      return cachedDevices;
-    }
-    final results = await CastDiscoveryService().search(timeout: timeout);
-    for (final device in results) {
-      _cachedDevices[device.id] = device;
-    }
-    return cachedDevices;
-  }
-
   /// Connects to [targetDevice] and either rejoins [appIdOverride] (or the
   /// Jellyfin Cast receiver app) if already running on the speaker, or launches
   /// it fresh. Set [sendIdentify] to false for non-Jellyfin receivers like
   /// [defaultMediaReceiverAppId].
-  Future<CastConnectOutcome> connect(
-    CastDevice targetDevice, {
-    String? appIdOverride,
-    bool sendIdentify = true,
-  }) async {
+  Future<CastConnectOutcome> connect(CastDevice targetDevice, {String? appIdOverride, bool sendIdentify = true}) async {
     Future<void> ensureServerInfo() async {
       _serverInfo ??= await _jellyfinApiHelper.loadServerPublicInfo();
     }
@@ -590,14 +547,12 @@ class GoogleCast {
       _logger.finest("<-- $payload");
     });
 
-    _receiverStatusStream = session.messageStream
-        .where((payload) => payload["type"] == "RECEIVER_STATUS")
-        .map((payload) {
-          final rawStatus = payload["status"];
-          return GoogleCastReceiverStatus.fromJson(
-            rawStatus is Map ? Map<String, dynamic>.from(rawStatus) : const {},
-          );
-        });
+    _receiverStatusStream = session.messageStream.where((payload) => payload["type"] == "RECEIVER_STATUS").map((
+      payload,
+    ) {
+      final rawStatus = payload["status"];
+      return GoogleCastReceiverStatus.fromJson(rawStatus is Map ? Map<String, dynamic>.from(rawStatus) : const {});
+    });
 
     _stateSubscription = session.stateStream.listen(
       (state) {
@@ -627,9 +582,7 @@ class GoogleCast {
     // Connect directly to the launched/rejoined app's transportId rather than
     // relying on cast_plus's internal _transportId, which latches permanently
     // onto the first RECEIVER_STATUS (e.g. Nest Hub's Backdrop idle screen).
-    session.socket.sendMessage(CastSession.kNamespaceConnection, session.sessionId, transportId, {
-      "type": "CONNECT",
-    });
+    session.socket.sendMessage(CastSession.kNamespaceConnection, session.sessionId, transportId, {"type": "CONNECT"});
   }
 
   Future<void> _launch(String targetAppId) async {
@@ -694,12 +647,10 @@ class GoogleCast {
   Stream<GoogleCastPayload> subscribeTo(String type) {
     if (_messageStream == null) throw StateError("NOT_READY");
 
-    return _messageStream!
-        .where((payload) => payload["type"] == type)
-        .map((payload) {
-          final data = payload["data"];
-          return data is Map ? Map<String, dynamic>.from(data) : const <String, dynamic>{};
-        });
+    return _messageStream!.where((payload) => payload["type"] == type).map((payload) {
+      final data = payload["data"];
+      return data is Map ? Map<String, dynamic>.from(data) : const <String, dynamic>{};
+    });
   }
 
   Stream<GoogleCastReceiverVolume> subscribeVolume() {
@@ -735,17 +686,13 @@ class GoogleCast {
       "playstatechange",
     };
 
-    return _messageStream!
-        .where((payload) => playbackCommands.contains(payload["type"]))
-        .map((payload) {
-          final eventType = payload["type"] as String;
-          final rawData = payload["data"];
-          final data = rawData is Map ? Map<String, dynamic>.from(rawData) : const <String, dynamic>{};
-          return GoogleCastPlaybackProgress.fromMessage(eventType, data);
-        });
+    return _messageStream!.where((payload) => playbackCommands.contains(payload["type"])).map((payload) {
+      final eventType = payload["type"] as String;
+      final rawData = payload["data"];
+      final data = rawData is Map ? Map<String, dynamic>.from(rawData) : const <String, dynamic>{};
+      return GoogleCastPlaybackProgress.fromMessage(eventType, data);
+    });
   }
-
-  bool isReadyOn(CastDevice device) => ready && _device?.id == device.id;
 
   // https://github.com/jellyfin/jellyfin-chromecast/blob/f8e263eaf02b57e495330f5022b0e6b58918928b/src/components/maincontroller.ts#L525
   void sendMessage(String command, [GoogleCastPayload options = const {}]) {
@@ -821,10 +768,6 @@ class GoogleCast {
   // Volume is handled on the Cast receiver namespace, not the Jellyfin app namespace.
   // https://docs.rs/crate/gcast/0.1.5/source/PROTOCOL.md#367
 
-  void mute() => _setVolume(const GoogleCastReceiverVolume(muted: true));
-
-  void unmute([double? volumeLevel]) => _setVolume(GoogleCastReceiverVolume(muted: false, level: volumeLevel));
-
   void setVolume(double level) => _setVolume(GoogleCastReceiverVolume(level: level.clamp(0.0, 1.0)));
 
   void _setVolume(GoogleCastReceiverVolume volume) {
@@ -849,10 +792,6 @@ class GoogleCast {
   void playNext(List<GoogleCastMediaItem> items) => _loadMedia("PlayNext", items);
 
   void playLast(List<GoogleCastMediaItem> items) => _loadMedia("PlayLast", items);
-
-  void shuffle(GoogleCastMediaItem item) => _loadMedia("Shuffle", [item]);
-
-  void instantMix(GoogleCastMediaItem item) => _loadMedia("InstantMix", [item]);
 
   void _loadMedia(String command, List<GoogleCastMediaItem> items) {
     sendMessage(command, {"items": items.map((e) => e.toJson()).toList()});
