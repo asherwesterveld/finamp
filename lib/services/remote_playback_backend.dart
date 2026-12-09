@@ -7,6 +7,7 @@ import 'package:finamp/models/google_cast_models.dart';
 import 'package:finamp/models/jellyfin_models.dart';
 import 'package:finamp/services/finamp_user_helper.dart';
 import 'package:finamp/services/google_cast.dart';
+import 'package:finamp/services/jellyfin_api_helper.dart';
 import 'package:finamp/services/queue_service.dart';
 import 'package:get_it/get_it.dart';
 import 'package:logging/logging.dart';
@@ -82,10 +83,12 @@ class GoogleCastRemoteBackend implements RemotePlaybackBackend {
     required CastDevice device,
     QueueService? queueService,
     FinampUserHelper? finampUserHelper,
+    JellyfinApiHelper? jellyfinApiHelper,
   }) : _googleCast = googleCast,
        _device = device,
        _queueService = queueService ?? GetIt.instance<QueueService>(),
-       _finampUserHelper = finampUserHelper ?? GetIt.instance<FinampUserHelper>() {
+       _finampUserHelper = finampUserHelper ?? GetIt.instance<FinampUserHelper>(),
+       _jellyfinApiHelper = jellyfinApiHelper ?? GetIt.instance<JellyfinApiHelper>() {
     _startSubscriptions();
   }
 
@@ -98,15 +101,19 @@ class GoogleCastRemoteBackend implements RemotePlaybackBackend {
   final CastDevice _device;
   final QueueService _queueService;
   final FinampUserHelper _finampUserHelper;
+  final JellyfinApiHelper _jellyfinApiHelper;
 
   final _stateController = StreamController<SessionInfo>.broadcast();
   final _disconnectController = StreamController<void>.broadcast();
+  final Map<String, BaseItemDto> _remoteItemCache = {};
+  final Set<String> _inFlightItemFetches = {};
 
   StreamSubscription<GoogleCastPlaybackProgress>? _playbackSub;
   StreamSubscription<GoogleCastPayload>? _mediaStatusSub;
   StreamSubscription<GoogleCastReceiverVolume>? _volumeSub;
   StreamSubscription<void>? _disconnectSub;
 
+  String? _activeJellyfinItemId;
   BaseItemDto? _nowPlayingItem;
   int? _positionTicks;
   DateTime? _positionUpdatedAt;
@@ -202,7 +209,13 @@ class GoogleCastRemoteBackend implements RemotePlaybackBackend {
       _isPaused = true;
     } else {
       if (progress.itemId != null) {
-        _nowPlayingItem = _resolveLocalItem(progress.itemId!) ?? _nowPlayingItem;
+        _activeJellyfinItemId = progress.itemId;
+        final resolved = _resolveLocalItem(progress.itemId!);
+        if (resolved != null) {
+          _nowPlayingItem = resolved;
+        } else {
+          unawaited(_fetchRemoteItem(progress.itemId!));
+        }
       }
       if (progress.positionTicks != null) {
         _positionTicks = progress.positionTicks;
@@ -294,6 +307,7 @@ class GoogleCastRemoteBackend implements RemotePlaybackBackend {
   SessionInfo _buildSessionInfo() {
     final user = _finampUserHelper.currentUser;
     final nowIso = DateTime.now().toUtc().toIso8601String();
+    final nowPlaying = _nowPlayingItem;
     return SessionInfo(
       id: id,
       serverId: user?.serverId,
@@ -309,7 +323,8 @@ class GoogleCastRemoteBackend implements RemotePlaybackBackend {
       supportsRemoteControl: true,
       hasCustomDeviceName: false,
       supportedCommands: supportedCommands,
-      nowPlayingItem: _nowPlayingItem,
+      nowPlayingItem: nowPlaying,
+      nowPlayingQueue: nowPlaying != null ? [QueueItem(id: nowPlaying.id.raw)] : null,
       playState: PlayerStateInfo(
         positionTicks: _effectivePositionTicks(),
         canSeek: true,
@@ -323,6 +338,8 @@ class GoogleCastRemoteBackend implements RemotePlaybackBackend {
 
   BaseItemDto? _resolveLocalItem(String itemId) {
     final normalized = _normalizeId(itemId);
+    final cached = _remoteItemCache[normalized];
+    if (cached != null) return cached;
     final queue = _queueService.getQueue();
     for (final entry in queue.fullQueue) {
       if (_normalizeId(entry.baseItemId.raw) == normalized) {
@@ -330,6 +347,31 @@ class GoogleCastRemoteBackend implements RemotePlaybackBackend {
       }
     }
     return null;
+  }
+
+  Future<void> _fetchRemoteItem(String itemId) async {
+    final normalized = _normalizeId(itemId);
+    if (_remoteItemCache.containsKey(normalized) || !_inFlightItemFetches.add(normalized)) {
+      return;
+    }
+    try {
+      final fetched = await _jellyfinApiHelper.getItems(itemIds: [BaseItemId(itemId)]);
+      if (_disposed) return;
+      if (fetched != null && fetched.isNotEmpty) {
+        final item = fetched.first;
+        _remoteItemCache[normalized] = item;
+        if (_activeJellyfinItemId != null && _normalizeId(_activeJellyfinItemId!) == normalized) {
+          _nowPlayingItem = item;
+          if (!_awaitingPlayConfirmation) {
+            _emitState();
+          }
+        }
+      }
+    } catch (e) {
+      _log.warning("Failed to fetch remote Cast item metadata for $itemId: $e");
+    } finally {
+      _inFlightItemFetches.remove(normalized);
+    }
   }
 
   static String _normalizeId(String id) => id.replaceAll("-", "").toLowerCase();

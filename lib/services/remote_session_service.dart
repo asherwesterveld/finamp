@@ -17,6 +17,7 @@ import 'package:finamp/services/playon_service.dart';
 import 'package:finamp/services/queue_service.dart';
 import 'package:finamp/services/remote_playback_backend.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
 import 'package:get_it/get_it.dart';
 import 'package:logging/logging.dart';
 import 'package:rxdart/rxdart.dart';
@@ -65,14 +66,54 @@ enum QueueAdoptionResult {
 ///
 /// This is the inverse of [PlayOnService], which handles the controllee side
 /// (receiving commands).
-class RemoteSessionService {
+class RemoteSessionService with WidgetsBindingObserver {
   RemoteSessionService() {
     if (Platform.isAndroid) {
       _outputSwitcherChannel.setMethodCallHandler(_handleAndroidRouteCallback);
     }
+    try {
+      WidgetsBinding.instance.addObserver(this);
+    } catch (_) {
+      // WidgetsBinding may not be initialized in pure unit tests.
+    }
   }
 
   static const _outputSwitcherChannel = MethodChannel("com.unicornsonlsd.finamp/output_switcher");
+
+  bool _isAppBackgrounded = false;
+  DateTime? _lastResumedAt;
+  CastDevice? _pendingCastRejoinDevice;
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused || state == AppLifecycleState.hidden) {
+      _isAppBackgrounded = true;
+    } else if (state == AppLifecycleState.resumed) {
+      _isAppBackgrounded = false;
+      _lastResumedAt = DateTime.now();
+      final pending = _pendingCastRejoinDevice;
+      if (pending != null && !isRemote) {
+        _pendingCastRejoinDevice = null;
+        unawaited(_rejoinCastAfterBackground(pending));
+      }
+    }
+  }
+
+  CastDevice? get _activeCastDevice {
+    final backend = _activeBackend;
+    if (backend is DefaultMediaCastBackend) return backend.device;
+    if (backend is GoogleCastRemoteBackend) return backend.device;
+    return null;
+  }
+
+  Future<void> _rejoinCastAfterBackground(CastDevice device) async {
+    _log.info("Auto-rejoining Google Cast session on ${device.friendlyName} after app resume");
+    try {
+      await connectGoogleCast(device, rejoinOnly: true);
+    } catch (e) {
+      _log.info("Background Cast rejoin on ${device.friendlyName} did not resume: $e");
+    }
+  }
 
   String? _lastAndroidRouteId;
   String? _lastAndroidRouteName;
@@ -406,7 +447,13 @@ class RemoteSessionService {
 
   /// Connects to a Google Cast [device] via the pure-Dart [GoogleCast] service
   /// and hands off the current local queue (Finamp-driven Cast).
-  Future<void> connectGoogleCast(CastDevice device) async {
+  ///
+  /// When [rejoinOnly] is true (used for silent auto-rejoin after iOS/Android
+  /// suspends sockets in the background), we only attach if the speaker is
+  /// still actively playing or paused; if it already stopped, we tear down
+  /// quietly without pushing the local queue.
+  Future<void> connectGoogleCast(CastDevice device, {bool rejoinOnly = false}) async {
+    _pendingCastRejoinDevice = null;
     _log.info("Connecting to Google Cast device ${device.friendlyName} (${device.id})");
 
     final wasPlaying = !_audioHandler.paused;
@@ -422,7 +469,7 @@ class RemoteSessionService {
       }
       _stopMonitoring();
       await _teardownBackend();
-    } else if (wasPlaying) {
+    } else if (wasPlaying && !rejoinOnly) {
       await _audioHandler.pause(disableFade: true, localOnly: true);
     }
 
@@ -469,6 +516,11 @@ class RemoteSessionService {
       final rejoinedActive = outcome == CastConnectOutcome.rejoined && await backend.probeActivePlayback();
       if (rejoinedActive) {
         _log.info("Rejoined active Cast playback on ${device.friendlyName}; syncing Finamp to speaker");
+      } else if (rejoinOnly) {
+        _log.info("Cast speaker ${device.friendlyName} is no longer playing; staying local");
+        _teardown();
+        unawaited(_audioHandler.refreshPlaybackStateAndMediaNotification());
+        return;
       } else if (_queueService.getQueue().currentTrack != null) {
         await pushQueueToRemote(startPosition: localPosition);
       }
@@ -485,6 +537,33 @@ class RemoteSessionService {
 
   void _handleBackendDisconnected() {
     if (!isRemote) return;
+    final castDevice = _activeCastDevice;
+    final justResumed = _lastResumedAt != null &&
+        DateTime.now().difference(_lastResumedAt!) < const Duration(seconds: 3);
+    if (castDevice != null && (_isAppBackgrounded || justResumed)) {
+      // iOS (and Android Doze) reclaims idle TCP sockets when the app is
+      // suspended in the background, sometimes delivering the Bad File
+      // Descriptor error milliseconds after AppLifecycleState.resumed.
+      // Silently tear down and rejoin the active Cast session on resume.
+      _log.info(
+        "Google Cast socket dropped due to OS background suspension "
+        "(backgrounded=$_isAppBackgrounded, justResumed=$justResumed); "
+        "will auto-rejoin ${castDevice.friendlyName}",
+      );
+      if (justResumed) {
+        unawaited(
+          disconnect(pauseRemote: false, resumeLocally: false).then((_) {
+            if (!isRemote) {
+              unawaited(_rejoinCastAfterBackground(castDevice));
+            }
+          }),
+        );
+      } else {
+        _pendingCastRejoinDevice = castDevice;
+        unawaited(disconnect(pauseRemote: false, resumeLocally: false));
+      }
+      return;
+    }
     _log.warning("Remote backend $_activeSessionId disconnected unexpectedly; falling back to local");
     GlobalSnackbar.message((context) => AppLocalizations.of(context)!.playOnRemoteDeviceDisconnected);
     unawaited(disconnect(pauseRemote: false));
