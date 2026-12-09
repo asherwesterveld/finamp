@@ -443,7 +443,8 @@ class DefaultMediaCastBackend implements RemotePlaybackBackend {
         "contentId": streamUri.toString(),
         "streamType": "BUFFERED",
         "contentType": contentType,
-        "duration": ?durationSeconds,
+        // ignore: use_null_aware_elements
+        if (durationSeconds != null) "duration": durationSeconds,
         "metadata": {
           "metadataType": 3, // MUSIC_TRACK
           "title": item.name ?? "",
@@ -566,7 +567,8 @@ class DefaultMediaCastBackend implements RemotePlaybackBackend {
     _googleCast.sendMediaMessage("QUEUE_INSERT", {
       "mediaSessionId": sessionId,
       "items": castItems,
-      "insertBefore": ?insertBefore,
+      // ignore: use_null_aware_elements
+      if (insertBefore != null) "insertBefore": insertBefore,
     });
   }
 
