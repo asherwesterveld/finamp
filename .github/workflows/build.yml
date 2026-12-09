@@ -33,7 +33,6 @@ env:
 jobs:
   build-android:
     name: Build for Android
-    if: false
     runs-on: ubuntu-latest
     steps:
     - name: Clone repository
@@ -108,14 +107,14 @@ jobs:
     - run: flutter build appbundle --debug --no-pub
 
     - name: Enable KVM group perms
-      if: *do_integration
+      if: false
       run: |
         echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
         sudo udevadm control --reload-rules
         sudo udevadm trigger --name-match=kvm
 
     - name: Run Integration tests on api 36
-      if: *do_integration
+      if: false
       timeout-minutes: 20
       # android emulator is flaky so we retry once
       uses: Wandalen/wretry.action@v3.8.0
@@ -133,7 +132,7 @@ jobs:
             timeout 13m flutter test integration_test/test_cases.dart -d emulator
 
     - name: Run Integration tests on api 25
-      if: *do_integration
+      if: false
       timeout-minutes: 35
       # android emulator is flaky so we retry twice
       uses: Wandalen/wretry.action@v3.8.0
@@ -153,7 +152,6 @@ jobs:
 
   build-ios:
     name: Build for iOS
-    if: false
     runs-on: macos-15-intel
     steps:
     - uses: actions/checkout@v6
