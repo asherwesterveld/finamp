@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:bonsoir/bonsoir.dart';
 import 'package:cast_plus/cast.dart';
@@ -9,8 +10,10 @@ import 'package:finamp/services/finamp_settings_helper.dart';
 import 'package:finamp/services/finamp_user_helper.dart';
 import 'package:finamp/services/jellyfin_api.dart';
 import 'package:finamp/services/jellyfin_api_helper.dart';
+import 'package:flutter/foundation.dart';
 import 'package:get_it/get_it.dart';
 import 'package:logging/logging.dart';
+import 'package:multicast_dns/multicast_dns.dart';
 
 // https://github.com/jellyfin/jellyfin/blob/0e73a56a457cd5b91673da2e42304066aadffbdb/Jellyfin.Server/Migrations/Routines/AddDefaultCastReceivers.cs#L29
 const defaultCastAppId = "F007D354";
@@ -77,7 +80,19 @@ class GoogleCast {
   /// than waiting for a fixed discovery timeout). Emits [cachedDevices]
   /// immediately if any are already known, and updates live as devices appear
   /// or disappear until the returned subscription is cancelled.
+  ///
+  /// Uses pure-Dart `multicast_dns` on Linux and Windows (so Linux works
+  /// without `avahi-daemon` and Windows resolves IPv4 addresses directly
+  /// instead of `.local` hostnames that `getaddrinfo` often rejects), and
+  /// native `bonsoir` on Android/iOS/macOS.
   Stream<List<CastDevice>> watchDevices() {
+    if (!kIsWeb && (Platform.isLinux || Platform.isWindows)) {
+      return _watchDevicesMulticastDns();
+    }
+    return _watchDevicesBonsoir();
+  }
+
+  Stream<List<CastDevice>> _watchDevicesBonsoir() {
     late final StreamController<List<CastDevice>> controller;
     BonsoirDiscovery? discovery;
     StreamSubscription<BonsoirDiscoveryEvent>? sub;
@@ -153,7 +168,222 @@ class GoogleCast {
     return controller.stream;
   }
 
+  Stream<List<CastDevice>> _watchDevicesMulticastDns() {
+    late final StreamController<List<CastDevice>> controller;
+    final clients = <MDnsClient>[];
+    Timer? refreshTimer;
+    var cancelled = false;
+    var scanning = false;
+
+    void emit() {
+      if (!cancelled && !controller.isClosed) {
+        controller.add(cachedDevices);
+      }
+    }
+
+    Map<String, String> parseTxt(String raw) {
+      final result = <String, String>{};
+      for (final line in raw.split('\n')) {
+        final idx = line.indexOf('=');
+        if (idx <= 0) continue;
+        final key = line.substring(0, idx).trim();
+        final value = line.substring(idx + 1).trim();
+        if (key.isNotEmpty) result[key] = value;
+      }
+      return result;
+    }
+
+    String extractServiceName(String domainName) {
+      const suffix = '._googlecast._tcp.local';
+      final lower = domainName.toLowerCase();
+      if (lower.endsWith(suffix)) {
+        return domainName.substring(0, domainName.length - suffix.length);
+      }
+      if (lower.endsWith('$suffix.')) {
+        return domainName.substring(0, domainName.length - suffix.length - 1);
+      }
+      return domainName;
+    }
+
+    Future<void> resolvePtr(MDnsClient mdns, String domainName) async {
+      if (cancelled) return;
+      try {
+        SrvResourceRecord? srv;
+        await for (final record in mdns.lookup<SrvResourceRecord>(
+          ResourceRecordQuery.service(domainName),
+          timeout: const Duration(seconds: 3),
+        )) {
+          srv = record;
+          break;
+        }
+        if (srv == null || cancelled) return;
+
+        final attrs = <String, String>{};
+        await for (final txt in mdns.lookup<TxtResourceRecord>(
+          ResourceRecordQuery.text(domainName),
+          timeout: const Duration(seconds: 2),
+        )) {
+          attrs.addAll(parseTxt(txt.text));
+          break;
+        }
+        if (cancelled) return;
+
+        String? ip;
+        await for (final addr in mdns.lookup<IPAddressResourceRecord>(
+          ResourceRecordQuery.addressIPv4(srv.target),
+          timeout: const Duration(seconds: 3),
+        )) {
+          ip = addr.address.address;
+          break;
+        }
+        if (ip == null || ip.isEmpty || cancelled) return;
+
+        final serviceName = extractServiceName(domainName);
+        var displayName = [attrs['md'], attrs['fn']].whereType<String>().join(' - ');
+        if (displayName.isEmpty) displayName = serviceName;
+
+        final device = CastDevice(
+          serviceName: serviceName,
+          name: displayName,
+          port: srv.port,
+          host: ip,
+          extras: attrs,
+        );
+        _cachedDevices[device.id] = device;
+        emit();
+      } catch (e) {
+        _logger.fine("mDNS resolve failed for $domainName: $e");
+      }
+    }
+
+    Future<void> scanClient(MDnsClient mdns) async {
+      if (cancelled) return;
+      final seen = <String>{};
+      final tasks = <Future<void>>[];
+      await for (final ptr in mdns.lookup<PtrResourceRecord>(
+        ResourceRecordQuery.serverPointer('_googlecast._tcp.local'),
+        timeout: const Duration(seconds: 4),
+      )) {
+        if (cancelled) break;
+        if (seen.add(ptr.domainName)) {
+          tasks.add(resolvePtr(mdns, ptr.domainName));
+        }
+      }
+      await Future.wait(tasks);
+    }
+
+    Future<void> runScan() async {
+      if (clients.isEmpty || cancelled || scanning) return;
+      scanning = true;
+      try {
+        await Future.wait(clients.map(scanClient));
+      } catch (e) {
+        _logger.warning("Google Cast multicast_dns scan failed: $e");
+      } finally {
+        scanning = false;
+        emit();
+      }
+    }
+
+    controller = StreamController<List<CastDevice>>(
+      onListen: () async {
+        if (cachedDevices.isNotEmpty) {
+          emit();
+        }
+        try {
+          // Create one MDnsClient per non-loopback IPv4 interface with
+          // IP_MULTICAST_IF set so multi-homed machines (e.g. Ethernet + Wi-Fi
+          // on different VLANs, or VPN/WSL adapters) query every local subnet.
+          final interfaces = await NetworkInterface.list(
+            includeLoopback: false,
+            type: InternetAddressType.IPv4,
+          );
+          final ipMulticastIfOption = Platform.isWindows ? 9 : 32;
+          for (final iface in interfaces) {
+            if (cancelled) break;
+            if (iface.addresses.isEmpty) continue;
+            final ifaceAddr = iface.addresses.first;
+            try {
+              final mdns = MDnsClient(
+                rawDatagramSocketFactory: (
+                  dynamic host,
+                  int port, {
+                  bool? reuseAddress,
+                  bool? reusePort,
+                  int? ttl,
+                }) async {
+                  final sock = await RawDatagramSocket.bind(
+                    host,
+                    port,
+                    reuseAddress: true,
+                    // Windows does not support SO_REUSEPORT.
+                    reusePort: !Platform.isWindows,
+                    ttl: ttl ?? 255,
+                  );
+                  try {
+                    sock.setRawOption(
+                      RawSocketOption(
+                        0, // IPPROTO_IP
+                        ipMulticastIfOption,
+                        Uint8List.fromList(ifaceAddr.rawAddress),
+                      ),
+                    );
+                  } catch (e) {
+                    _logger.fine(
+                      "Could not set IP_MULTICAST_IF on ${iface.name}: $e",
+                    );
+                  }
+                  return sock;
+                },
+              );
+              await mdns.start(interfacesFactory: (_) async => [iface]);
+              if (cancelled) {
+                mdns.stop();
+                break;
+              }
+              clients.add(mdns);
+            } catch (e) {
+              _logger.fine(
+                "Skipping mDNS on interface ${iface.name} (${ifaceAddr.address}): $e",
+              );
+            }
+          }
+          if (cancelled) return;
+          unawaited(runScan());
+          refreshTimer = Timer.periodic(const Duration(seconds: 10), (_) {
+            unawaited(runScan());
+          });
+        } catch (e) {
+          _logger.warning("Google Cast multicast_dns start failed: $e");
+          emit();
+        }
+      },
+      onCancel: () {
+        cancelled = true;
+        refreshTimer?.cancel();
+        refreshTimer = null;
+        for (final mdns in clients) {
+          try {
+            mdns.stop();
+          } catch (_) {}
+        }
+        clients.clear();
+      },
+    );
+
+    return controller.stream;
+  }
+
   Future<List<CastDevice>> search({Duration timeout = const Duration(seconds: 5)}) async {
+    if (!kIsWeb && (Platform.isLinux || Platform.isWindows)) {
+      final sub = watchDevices().listen((_) {});
+      try {
+        await Future<void>.delayed(timeout);
+      } finally {
+        await sub.cancel();
+      }
+      return cachedDevices;
+    }
     final results = await CastDiscoveryService().search(timeout: timeout);
     for (final device in results) {
       _cachedDevices[device.id] = device;
