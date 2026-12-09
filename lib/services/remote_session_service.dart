@@ -229,8 +229,7 @@ class RemoteSessionService with WidgetsBindingObserver {
   bool get isRemote => _activeSessionId != null;
 
   /// Whether the active remote target is a Google Cast device.
-  bool get isGoogleCast =>
-      _activeBackend is GoogleCastRemoteBackend || _activeBackend is DefaultMediaCastBackend;
+  bool get isGoogleCast => _activeBackend is GoogleCastRemoteBackend || _activeBackend is DefaultMediaCastBackend;
 
   /// The active Google Cast device id (mDNS service name), or null if not
   /// casting to a Google Cast device.
@@ -292,11 +291,7 @@ class RemoteSessionService with WidgetsBindingObserver {
         position = duration;
       }
     }
-    return RemotePlaybackState(
-      position: position,
-      duration: duration,
-      playing: playing,
-    );
+    return RemotePlaybackState(position: position, duration: duration, playing: playing);
   }
 
   /// Begins controlling [session]. If [migrateQueue] is true, the current
@@ -482,8 +477,8 @@ class RemoteSessionService with WidgetsBindingObserver {
   void _handleBackendDisconnected() {
     if (!isRemote) return;
     final castDevice = _activeCastDevice;
-    final justResumed = _lastResumedAt != null &&
-        DateTime.now().difference(_lastResumedAt!) < const Duration(seconds: 3);
+    final justResumed =
+        _lastResumedAt != null && DateTime.now().difference(_lastResumedAt!) < const Duration(seconds: 3);
     if (castDevice != null && (_isAppBackgrounded || justResumed)) {
       // iOS (and Android Doze) reclaims idle TCP sockets when the app is
       // suspended in the background, sometimes delivering the Bad File
