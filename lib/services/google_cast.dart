@@ -209,10 +209,8 @@ class GoogleCast {
 
   Stream<List<CastDevice>> _watchDevicesMulticastDns() {
     late final StreamController<List<CastDevice>> controller;
-    final clients = <MDnsClient>[];
-    Timer? refreshTimer;
+    final activeClients = <MDnsClient>[];
     var cancelled = false;
-    var scanning = false;
 
     void emit() {
       if (!cancelled && !controller.isClosed) {
@@ -244,33 +242,50 @@ class GoogleCast {
       return domainName;
     }
 
+    bool isLikelyVpnInterface(String name) {
+      final lower = name.toLowerCase();
+      return lower.startsWith('tailscale') ||
+          lower.startsWith('wg') ||
+          lower.startsWith('tun') ||
+          lower.startsWith('tap') ||
+          lower.startsWith('utun');
+    }
+
     Future<void> resolvePtr(MDnsClient mdns, String domainName) async {
       if (cancelled) return;
       try {
-        SrvResourceRecord? srv;
-        await for (final record in mdns.lookup<SrvResourceRecord>(
-          ResourceRecordQuery.service(domainName),
-          timeout: const Duration(seconds: 3),
-        )) {
-          srv = record;
-          break;
-        }
-        if (srv == null || cancelled) return;
+        // Query SRV and TXT in parallel; TXT is optional so a dropped TXT
+        // packet never prevents discovering the speaker.
+        final srvFuture = () async {
+          await for (final record in mdns.lookup<SrvResourceRecord>(
+            ResourceRecordQuery.service(domainName),
+            timeout: const Duration(seconds: 2),
+          )) {
+            return record;
+          }
+          return null;
+        }();
+        final txtFuture = () async {
+          final map = <String, String>{};
+          await for (final txt in mdns.lookup<TxtResourceRecord>(
+            ResourceRecordQuery.text(domainName),
+            timeout: const Duration(seconds: 2),
+          )) {
+            map.addAll(parseTxt(txt.text));
+            break;
+          }
+          return map;
+        }();
 
-        final attrs = <String, String>{};
-        await for (final txt in mdns.lookup<TxtResourceRecord>(
-          ResourceRecordQuery.text(domainName),
-          timeout: const Duration(seconds: 2),
-        )) {
-          attrs.addAll(parseTxt(txt.text));
-          break;
-        }
+        final srv = await srvFuture;
+        if (srv == null || cancelled) return;
+        final attrs = await txtFuture;
         if (cancelled) return;
 
         String? ip;
         await for (final addr in mdns.lookup<IPAddressResourceRecord>(
           ResourceRecordQuery.addressIPv4(srv.target),
-          timeout: const Duration(seconds: 3),
+          timeout: const Duration(seconds: 2),
         )) {
           ip = addr.address.address;
           break;
@@ -295,31 +310,98 @@ class GoogleCast {
       }
     }
 
-    Future<void> scanClient(MDnsClient mdns) async {
+    /// Runs a single fresh-client mDNS scan across all non-loopback IPv4
+    /// interfaces. Using a fresh [MDnsClient] per round avoids `multicast_dns`'s
+    /// internal PTR cache short-circuiting subsequent queries, so speakers that
+    /// missed an earlier Wi-Fi multicast packet are reliably picked up.
+    Future<void> runFreshRound() async {
       if (cancelled) return;
-      final seen = <String>{};
-      final tasks = <Future<void>>[];
-      await for (final ptr in mdns.lookup<PtrResourceRecord>(
-        ResourceRecordQuery.serverPointer('_googlecast._tcp.local'),
-        timeout: const Duration(seconds: 4),
-      )) {
-        if (cancelled) break;
-        if (seen.add(ptr.domainName)) {
-          tasks.add(resolvePtr(mdns, ptr.domainName));
-        }
-      }
-      await Future.wait(tasks);
-    }
+      final interfaces = await NetworkInterface.list(
+        includeLoopback: false,
+        type: InternetAddressType.IPv4,
+      );
+      final ipMulticastIfOption = Platform.isWindows ? 9 : 32;
+      final roundClients = <MDnsClient>[];
 
-    Future<void> runScan() async {
-      if (clients.isEmpty || cancelled || scanning) return;
-      scanning = true;
       try {
-        await Future.wait(clients.map(scanClient));
+        for (final iface in interfaces) {
+          if (cancelled) break;
+          if (iface.addresses.isEmpty || isLikelyVpnInterface(iface.name)) {
+            continue;
+          }
+          final ifaceAddr = iface.addresses.first;
+          try {
+            final mdns = MDnsClient(
+              rawDatagramSocketFactory: (
+                dynamic host,
+                int port, {
+                bool? reuseAddress,
+                bool? reusePort,
+                int? ttl,
+              }) async {
+                final sock = await RawDatagramSocket.bind(
+                  host,
+                  port,
+                  reuseAddress: true,
+                  // Windows does not support SO_REUSEPORT.
+                  reusePort: !Platform.isWindows,
+                  ttl: ttl ?? 255,
+                );
+                try {
+                  sock.setRawOption(
+                    RawSocketOption(
+                      0, // IPPROTO_IP
+                      ipMulticastIfOption,
+                      Uint8List.fromList(ifaceAddr.rawAddress),
+                    ),
+                  );
+                } catch (e) {
+                  _logger.fine(
+                    "Could not set IP_MULTICAST_IF on ${iface.name}: $e",
+                  );
+                }
+                return sock;
+              },
+            );
+            await mdns.start(interfacesFactory: (_) async => [iface]);
+            if (cancelled) {
+              mdns.stop();
+              break;
+            }
+            roundClients.add(mdns);
+            activeClients.add(mdns);
+          } catch (e) {
+            _logger.fine(
+              "Skipping mDNS on interface ${iface.name} (${ifaceAddr.address}): $e",
+            );
+          }
+        }
+
+        if (cancelled || roundClients.isEmpty) return;
+
+        await Future.wait(roundClients.map((mdns) async {
+          final seen = <String>{};
+          final tasks = <Future<void>>[];
+          await for (final ptr in mdns.lookup<PtrResourceRecord>(
+            ResourceRecordQuery.serverPointer('_googlecast._tcp.local'),
+            timeout: const Duration(milliseconds: 2500),
+          )) {
+            if (cancelled) break;
+            if (seen.add(ptr.domainName)) {
+              tasks.add(resolvePtr(mdns, ptr.domainName));
+            }
+          }
+          await Future.wait(tasks);
+        }));
       } catch (e) {
         _logger.warning("Google Cast multicast_dns scan failed: $e");
       } finally {
-        scanning = false;
+        for (final mdns in roundClients) {
+          activeClients.remove(mdns);
+          try {
+            mdns.stop();
+          } catch (_) {}
+        }
         emit();
       }
     }
@@ -329,84 +411,27 @@ class GoogleCast {
         if (cachedDevices.isNotEmpty) {
           emit();
         }
-        try {
-          // Create one MDnsClient per non-loopback IPv4 interface with
-          // IP_MULTICAST_IF set so multi-homed machines (e.g. Ethernet + Wi-Fi
-          // on different VLANs, or VPN/WSL adapters) query every local subnet.
-          final interfaces = await NetworkInterface.list(
-            includeLoopback: false,
-            type: InternetAddressType.IPv4,
-          );
-          final ipMulticastIfOption = Platform.isWindows ? 9 : 32;
-          for (final iface in interfaces) {
-            if (cancelled) break;
-            if (iface.addresses.isEmpty) continue;
-            final ifaceAddr = iface.addresses.first;
-            try {
-              final mdns = MDnsClient(
-                rawDatagramSocketFactory: (
-                  dynamic host,
-                  int port, {
-                  bool? reuseAddress,
-                  bool? reusePort,
-                  int? ttl,
-                }) async {
-                  final sock = await RawDatagramSocket.bind(
-                    host,
-                    port,
-                    reuseAddress: true,
-                    // Windows does not support SO_REUSEPORT.
-                    reusePort: !Platform.isWindows,
-                    ttl: ttl ?? 255,
-                  );
-                  try {
-                    sock.setRawOption(
-                      RawSocketOption(
-                        0, // IPPROTO_IP
-                        ipMulticastIfOption,
-                        Uint8List.fromList(ifaceAddr.rawAddress),
-                      ),
-                    );
-                  } catch (e) {
-                    _logger.fine(
-                      "Could not set IP_MULTICAST_IF on ${iface.name}: $e",
-                    );
-                  }
-                  return sock;
-                },
-              );
-              await mdns.start(interfacesFactory: (_) async => [iface]);
-              if (cancelled) {
-                mdns.stop();
-                break;
-              }
-              clients.add(mdns);
-            } catch (e) {
-              _logger.fine(
-                "Skipping mDNS on interface ${iface.name} (${ifaceAddr.address}): $e",
-              );
-            }
-          }
-          if (cancelled) return;
-          unawaited(runScan());
-          refreshTimer = Timer.periodic(const Duration(seconds: 10), (_) {
-            unawaited(runScan());
-          });
-        } catch (e) {
-          _logger.warning("Google Cast multicast_dns start failed: $e");
-          emit();
+        var round = 0;
+        while (!cancelled) {
+          round++;
+          await runFreshRound();
+          if (cancelled) break;
+          // Run 3 rapid initial bursts to catch speakers that missed a Wi-Fi
+          // multicast packet, then refresh every 5s while the menu stays open.
+          final delay = round < 3
+              ? const Duration(milliseconds: 400)
+              : const Duration(seconds: 5);
+          await Future<void>.delayed(delay);
         }
       },
       onCancel: () {
         cancelled = true;
-        refreshTimer?.cancel();
-        refreshTimer = null;
-        for (final mdns in clients) {
+        for (final mdns in List<MDnsClient>.from(activeClients)) {
           try {
             mdns.stop();
           } catch (_) {}
         }
-        clients.clear();
+        activeClients.clear();
       },
     );
 
