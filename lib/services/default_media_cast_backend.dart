@@ -216,7 +216,8 @@ class DefaultMediaCastBackend implements RemotePlaybackBackend {
           unawaited(_fetchRemoteItem(jellyfinItemId));
         }
       }
-      final trackChanged = jellyfinItemId != null && prevItemId != null && _normalizeId(jellyfinItemId) != _normalizeId(prevItemId);
+      final trackChanged =
+          jellyfinItemId != null && prevItemId != null && _normalizeId(jellyfinItemId) != _normalizeId(prevItemId);
       final currentTime = status["currentTime"];
       if (currentTime is num) {
         final reportedTicks = (currentTime * ticksPerSecond).round();
@@ -225,7 +226,8 @@ class DefaultMediaCastBackend implements RemotePlaybackBackend {
         // `currentTime: 0` during the first ~1.5s while the audio pipeline
         // primes; ignore small backwards regressions on the same playing track
         // so the progress bar doesn't flicker between 0:00 and 0:01.
-        final isStartJitter = !trackChanged &&
+        final isStartJitter =
+            !trackChanged &&
             !_isPaused &&
             playerState == "PLAYING" &&
             currentEffective != null &&
@@ -294,15 +296,13 @@ class DefaultMediaCastBackend implements RemotePlaybackBackend {
     final effectiveQueue = _remoteQueueItems.isNotEmpty
         ? _remoteQueueItems
         : (nowPlaying != null
-            ? [
-                QueueItem(
-                  id: nowPlaying.id.raw,
-                  playlistItemId: _currentCastQueueItemId != null
-                      ? "cast_$_currentCastQueueItemId"
-                      : null,
-                ),
-              ]
-            : null);
+              ? [
+                  QueueItem(
+                    id: nowPlaying.id.raw,
+                    playlistItemId: _currentCastQueueItemId != null ? "cast_$_currentCastQueueItemId" : null,
+                  ),
+                ]
+              : null);
     return SessionInfo(
       id: id,
       serverId: user?.serverId,
@@ -320,9 +320,7 @@ class DefaultMediaCastBackend implements RemotePlaybackBackend {
       supportedCommands: supportedCommands,
       nowPlayingItem: nowPlaying,
       nowPlayingQueue: effectiveQueue,
-      playlistItemId: _currentCastQueueItemId != null
-          ? "cast_$_currentCastQueueItemId"
-          : null,
+      playlistItemId: _currentCastQueueItemId != null ? "cast_$_currentCastQueueItemId" : null,
       playState: PlayerStateInfo(
         positionTicks: _effectivePositionTicks(),
         canSeek: true,
@@ -424,9 +422,7 @@ class DefaultMediaCastBackend implements RemotePlaybackBackend {
 
     final streamUri = baseUri.replace(pathSegments: pathSegments, queryParameters: queryParams);
 
-    final imageItemId = item.albumPrimaryImageTag != null && item.albumId != null
-        ? item.albumId!.raw
-        : item.id.raw;
+    final imageItemId = item.albumPrimaryImageTag != null && item.albumId != null ? item.albumId!.raw : item.id.raw;
     final imageTag = item.albumPrimaryImageTag ?? item.imageTags?["Primary"];
     final imageUrl = imageTag != null
         ? baseUri
@@ -442,13 +438,12 @@ class DefaultMediaCastBackend implements RemotePlaybackBackend {
     return {
       "autoplay": true,
       "preloadTime": 5,
-      if (startPosition != null && startPosition > Duration.zero)
-        "startTime": startPosition.inMilliseconds / 1000.0,
+      if (startPosition != null && startPosition > Duration.zero) "startTime": startPosition.inMilliseconds / 1000.0,
       "media": {
         "contentId": streamUri.toString(),
         "streamType": "BUFFERED",
         "contentType": contentType,
-        if (durationSeconds != null) "duration": durationSeconds,
+        "duration": ?durationSeconds,
         "metadata": {
           "metadataType": 3, // MUSIC_TRACK
           "title": item.name ?? "",
@@ -512,11 +507,7 @@ class DefaultMediaCastBackend implements RemotePlaybackBackend {
     _isPaused = true;
     _awaitingPlayConfirmation = true;
 
-    _googleCast.sendMediaMessage("QUEUE_LOAD", {
-      "items": castItems,
-      "startIndex": 0,
-      "repeatMode": repeatMode,
-    });
+    _googleCast.sendMediaMessage("QUEUE_LOAD", {"items": castItems, "startIndex": 0, "repeatMode": repeatMode});
   }
 
   Future<List<int>> _fetchAllCastQueueItemIds(int sessionId) async {
@@ -548,18 +539,12 @@ class DefaultMediaCastBackend implements RemotePlaybackBackend {
 
     final staleUpcomingIds = allIds.sublist(currentIdx + 1);
     if (staleUpcomingIds.isNotEmpty) {
-      _googleCast.sendMediaMessage("QUEUE_REMOVE", {
-        "mediaSessionId": sessionId,
-        "itemIds": staleUpcomingIds,
-      });
+      _googleCast.sendMediaMessage("QUEUE_REMOVE", {"mediaSessionId": sessionId, "itemIds": staleUpcomingIds});
     }
 
     if (upcomingItems.isNotEmpty) {
       final newItems = upcomingItems.take(_maxQueueLoadItems - 1).map(_buildQueueItem).toList();
-      _googleCast.sendMediaMessage("QUEUE_INSERT", {
-        "mediaSessionId": sessionId,
-        "items": newItems,
-      });
+      _googleCast.sendMediaMessage("QUEUE_INSERT", {"mediaSessionId": sessionId, "items": newItems});
     }
     return true;
   }
@@ -581,7 +566,7 @@ class DefaultMediaCastBackend implements RemotePlaybackBackend {
     _googleCast.sendMediaMessage("QUEUE_INSERT", {
       "mediaSessionId": sessionId,
       "items": castItems,
-      if (insertBefore != null) "insertBefore": insertBefore,
+      "insertBefore": ?insertBefore,
     });
   }
 

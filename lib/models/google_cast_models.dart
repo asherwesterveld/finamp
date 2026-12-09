@@ -106,16 +106,10 @@ class GoogleCastReceiverVolume {
 
   factory GoogleCastReceiverVolume.fromJson(GoogleCastPayload json) {
     final rawLevel = json["level"];
-    return GoogleCastReceiverVolume(
-      level: rawLevel is num ? rawLevel.toDouble() : null,
-      muted: json["muted"] as bool?,
-    );
+    return GoogleCastReceiverVolume(level: rawLevel is num ? rawLevel.toDouble() : null, muted: json["muted"] as bool?);
   }
 
-  GoogleCastPayload toJson() => {
-    if (level != null) "level": level,
-    if (muted != null) "muted": muted,
-  };
+  GoogleCastPayload toJson() => {if (level != null) "level": level, if (muted != null) "muted": muted};
 }
 
 class GoogleCastReceiverStatus {
